@@ -452,6 +452,23 @@ class ThreadAttachmentOutput(StrictModel):
     remaining: list[str] = Field(default_factory=list, max_length=16)
 
 
+def _resolve_attachment_plans(output: ThreadAttachmentOutput, plans: list[dict[str, Any]]) -> ThreadAttachmentOutput:
+    """仅按原角色指定的双重绑定解引用同版规划，保留所有状态、判断、证据和显式定义。"""
+    active = {plan["thread_id"]: plan for plan in plans}
+    resolved = []
+    for item in output.threads:
+        record = active.get(item.thread_id)
+        if (item.plan is None and record and item.kind == record.get("kind")
+                and item.plan_source_id and item.plan_source_id == record.get("source_id")
+                and item.plan_source_hash and item.plan_source_hash == record.get("source_hash")):
+            plan = _plan({key: value for key, value in record.items() if key in PromisePlan.model_fields})
+            # 重新计算定义摘要，不信任候选带来的编号或过期目录。完成条件仍须逐项对照原文。
+            if _binding(plan) == (item.plan_source_id, item.plan_source_hash):
+                item = item.model_copy(update={"plan": PromisePlan.model_validate(plan)})
+        resolved.append(item)
+    return output.model_copy(update={"threads": resolved})
+
+
 async def complete_thread_attachment(engine, project, work_id: str, *, resume: bool = False) -> dict[str, Any]:
     """沿原任务补齐可选线索派生索引；原章和原记忆不改，未知返回及用户停止不重放。"""
     import asyncio
@@ -582,7 +599,7 @@ async def complete_thread_attachment(engine, project, work_id: str, *, resume: b
             if not state.get("request_pending") and isinstance(state.get("candidate"), dict):
                 # 旧版本可能已拿到合格的阶段性记录，只因未来条件仍开放而停住。复核同源回执即可。
                 try:
-                    candidate = ThreadAttachmentOutput.model_validate(state["candidate"])
+                    candidate = _resolve_attachment_plans(ThreadAttachmentOutput.model_validate(state["candidate"]), plans)
                 except ValueError:
                     candidate = None
                 if (candidate is not None and compatible_prior(candidate, prior, previous_basis, basis)
@@ -633,6 +650,8 @@ async def complete_thread_attachment(engine, project, work_id: str, *, resume: b
                     gaps=["原请求期间来源已变化，参考旧答复，只重新核对改变的来源。"])
                 continue
             await save_status("running", request_pending=False)
+            # 旧候选、恢复的原始返回、新请求均走同一解引用和证据检查。
+            output = _resolve_attachment_plans(output, plans)
             additions = new_sources(output)
             if additions:
                 selected.update(additions)
@@ -643,10 +662,15 @@ async def complete_thread_attachment(engine, project, work_id: str, *, resume: b
             if gaps:
                 # 同一实际缺项仍未补齐时，理由措辞变化不能重新触发付费请求。
                 unchanged = state.get("gaps") == gaps
-                await save_status("waiting_condition" if unchanged else "running", candidate=output.model_dump(mode="json"), gaps=gaps,
-                    summary="附加记录仍有依据待补，原正史和后续创作保持；后台保留具体缺口。")
+                # 公开原因保留问题类型，隐藏内部线索编号和模型附带的引文。
+                reasons = list(dict.fromkeys(re.sub(r"^承诺 \S+ ", "", gap.split("：", 1)[0]) for gap in gaps))
+                summary = f"第 {number} 章伏笔记录还差 {len(gaps)} 项核对。" + "。".join(reasons[:3]) + "。正文和原记忆已保留。"
                 if unchanged:
-                    return {"status": "waiting_condition", "summary": "附件没有新依据，已保留断点，未重复相同请求。"}
+                    summary += "同一缺口仍在，已暂停重复请求。请核对规划和原文后继续补全记录。"
+                await save_status("waiting_condition" if unchanged else "running", candidate=output.model_dump(mode="json"),
+                    gaps=gaps, summary=summary)
+                if unchanged:
+                    return {"status": "waiting_condition", "summary": summary}
                 continue
             async with project_write_lock(project.root):
                 # 写入前重新核原文、手改、规划及读过的前史，迟到结果不覆盖新版本。

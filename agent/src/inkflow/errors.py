@@ -33,6 +33,10 @@ class ValidationGateError(InkFlowError):
     """确定性门禁拒绝继续。"""
 
 
+class ReviewDraftChanged(ValidationGateError):
+    """原待审稿已失效，只能依据当前章节状态续接，不能重试旧审查。"""
+
+
 def provider_failure_guidance(message: str) -> dict[str, str] | None:
     match = re.search(r"\bHTTP\s+(401|402|403)\b", message, re.I)
     if not match:

@@ -59,7 +59,18 @@ type TreeItem = {
 type TreeGroup = { id: string; label: string; items: TreeItem[] };
 type QueuedChatMessage = { id: string; root: string; message: string; createdAt: string; artifactId?: string; sourceRunId?: string; delivery?: "checking" | "queued" | "receipt_unknown" };
 type ProjectTree = { root: string; items: TreeItem[]; groups: TreeGroup[] };
-type OpenedProject = { dashboard: Dashboard; tree: ProjectTree; canon_migration?: CanonMigration; recovery_deferred?: boolean };
+type OpenedProject = { dashboard: Dashboard; tree: ProjectTree; tree_revision?: string; dashboard_revision?: string; canon_migration?: CanonMigration; recovery_deferred?: boolean };
+// 只合并同一项目、同一窗口内正在读取的用量概览，不复用已结算的旧数据或完整历史请求。
+const usageReads = new Map<string, Promise<CollaborationOverview["usage"]>>();
+function readCurrentUsage(root: string) {
+  const pending = usageReads.get(root);
+  if (pending) return pending;
+  const request = window.inkflow.request<CollaborationOverview["usage"]>("usage.overview", { project_root: root })
+    .finally(() => usageReads.delete(root));
+  usageReads.set(root, request);
+  return request;
+}
+
 type Statistics = {
   characters: number;
   paragraphs: number;
@@ -170,7 +181,12 @@ type EngineEvent = {
   };
 };
 type MessageProcess = { runId?: string; startedAt: string; finishedAt?: string; status: string; steps: EngineEvent[] };
-type Message = { id: string; role: "user" | "assistant" | "system"; text: string; details?: string; indices?: TreeItem[]; reasoning?: string[]; animate?: boolean; createdAt?: string; process?: MessageProcess; guidance?: { chapterNo?: number; nextSteps?: SuggestedPromptItem[] }; guidanceDelivery?: "checking" | "received" | "applied" | "deferred" };
+type TurnPreview = {
+  turns: number; confirmation_token: string; settings_changed: number; settings_restored: number;
+  accepted_before: number; accepted_after: number;
+  impact: { create: string[]; overwrite: string[]; remove_to_recoverable_trash: string[] };
+};
+type Message = { turnId?: string; id: string; role: "user" | "assistant" | "system"; text: string; details?: string; indices?: TreeItem[]; reasoning?: string[]; animate?: boolean; createdAt?: string; process?: MessageProcess; guidance?: { chapterNo?: number; nextSteps?: SuggestedPromptItem[] }; guidanceDelivery?: "checking" | "received" | "applied" | "deferred" };
 const messageHistoryPageSize = 40;
 type ConversationHistoryEntry = { id: string; user: string; assistant: string; action_note: string; recorded_at: string; run_id?: string; process?: MessageProcess };
 type ConversationMessageReceipt = { id: string; status: string; project_root?: string; conversation_id?: string; message_kind?: string; message?: string; reply?: string; run_id?: string; created_at?: string; process?: MessageProcess };
@@ -223,7 +239,7 @@ function restoreConversationOutbox(root: string, history: ConversationHistoryRes
     if (entry) {
       const process = historyMessageProcess(entry);
       messages.push({ id: `${entry.id}-user`, role: "user", text: entry.user, createdAt: entry.recorded_at },
-        { id: `${entry.id}-assistant`, role: "assistant", text: entry.assistant, createdAt: entry.recorded_at,
+        { id: `${entry.id}-assistant`, turnId: entry.run_id, role: "assistant", text: entry.assistant, createdAt: entry.recorded_at,
           process, guidance: processGuidance(process) });
       continue;
     }
@@ -430,7 +446,7 @@ type QualifiedProduction = { accepted_products: number; unknown_cost_calls: numb
 type RecentCacheSummary = { calls: number; reported_calls: number; unknown_calls: number; input_tokens: number; hit_tokens: number; miss_tokens: number; hit_rate: number | null; last_at: string | null; by_role?: Record<string, { calls: number; reported_calls: number; unknown_calls: number; hit_rate: number | null }>; by_family?: Record<string, { calls: number; reported_calls: number; input_tokens: number; hit_tokens: number; miss_tokens: number; hit_rate: number | null }>; performance_diagnostic?: PerformanceDiagnostic; qualified_production?: QualifiedProduction };
 type VoiceInstallProgress = { status: string; stage: string; progress: number; summary: string; downloaded_mb: number; retryable: boolean; error?: string };
 type PersistentUsage = { calls: number; since: string | null; estimated_cost: number; pending_estimated_cost: number | null; known_pending_estimated_cost?: number; unknown_usage_calls: number; unknown_cost_calls: number; price_note: string };
-type PendingWorkItem = { display_reason?: string; display_scope?: string; id: string; kind: string; status: string; reason: string; next_action: string; chapter_no?: number | null; remaining_chapter_no?: number; completed_through?: number; handling?: string; can_process?: boolean; can_reject?: boolean; reject_label?: string; reject_impact?: string; reject_blocked_reason?: string; updated_at?: string; rejection?: { reason?: string; at?: string }; parent_id?: string; processing_attempts?: number; source?: Record<string, unknown>; intent?: { action?: string; batch_id?: string | null; end_chapter_no?: number | null } };
+type PendingWorkItem = { preparation_progress?: string[]; display_reason?: string; display_scope?: string; id: string; kind: string; status: string; reason: string; next_action: string; chapter_no?: number | null; remaining_chapter_no?: number; completed_through?: number; handling?: string; can_process?: boolean; can_reject?: boolean; reject_label?: string; reject_impact?: string; reject_blocked_reason?: string; updated_at?: string; rejection?: { reason?: string; at?: string }; parent_id?: string; processing_attempts?: number; source?: Record<string, unknown>; intent?: { action?: string; batch_id?: string | null; end_chapter_no?: number | null } };
 type CollaborationOverview = { messages: CollaborationMessage[]; pending_work?: PendingWorkItem[]; maintenance_work?: PendingWorkItem[]; rejected_work?: PendingWorkItem[]; threads?: Array<Record<string, unknown>>; tasks: Array<Record<string, unknown>>; batches: BatchSummary[]; learning_events: LearningEvent[]; artifacts?: Array<Record<string, unknown>>; trace_runs?: TraceRun[]; usage?: UsageSummary & { by_agent_role?: Record<string, UsageSummary>; current_model_cache?: CurrentModelCache; recent_deepseek_cache?: RecentCacheSummary | null; estimated_cost: number | null; currency: string; pricing_configured: boolean; accounting?: { available: boolean; warning?: string; project?: PersistentUsage; all_projects?: PersistentUsage } } };
 type PrefillResult = { insertion: string; document_hash: string; cursor_offset: number; confidence: string };
 // Structured outcomes lead expressions; prose mentions of past failures do not override a completed task.
@@ -622,6 +638,8 @@ function App() {
   const [conversationSwitching, setConversationSwitching] = useState(false);
   const [librarySection, setLibrarySection] = useState<LibrarySection>("draft");
   const [events, setEvents] = useState<EngineEvent[]>([]);
+  const [undoRuns, setUndoRuns] = useState<string[]>([]);
+  const undoInFlight = useRef(false);
   const [messages, setMessages] = useState<Message[]>([
     {
       id: "welcome",
@@ -657,6 +675,9 @@ function App() {
   const workspaceViewRef = useRef<SavedWorkspaceView | null>(null);
   const [recoveryDraft, setRecoveryDraft] = useState<DocumentUploadCandidate | null>(null);
   const projectRefreshRef = useRef<{ root: string; promise: Promise<void> } | null>(null);
+  const lastView = useRef<{ root: string; view: OpenedProject } | null>(null);
+  // 显式刷新和切书会使此前尚在等待的轮询失效，即使它恰好在新刷新完成后才返回。
+  const viewGeneration = useRef(0);
   const projectRecoveryPendingRef = useRef<string | null>(null);
   const suggestionRefreshRef = useRef<{ root: string; promise: Promise<void> } | null>(null);
   const cancelRequestedRef = useRef(false);
@@ -782,6 +803,8 @@ function App() {
     projectRootRef.current = state.projectRoot;
     setProjectRoot(state.projectRoot);
     setProjectLoading(false);
+    viewGeneration.current += 1;
+    lastView.current = null;
     setDashboard((state.dashboard ?? null) as Dashboard | null);
     setTree((state.tree ?? null) as ProjectTree | null);
     replaceEditorDocument((state.document ?? null) as DocumentData | null, state.projectRoot);
@@ -805,7 +828,9 @@ function App() {
     workspace.setConversationOverviewRatio(readWorkspaceLayout(view?.layout, null).conversationOverviewRatio, false);
   }, [replaceEditorDocument]);
 
+  /** 预览与恢复期间保持编辑器快照不变，避免在旧稿上追加输入。 */
   const changeEditorText = useCallback((value: string) => {
+    if (undoInFlight.current) return;
     editorSnapshotRef.current = { ...editorSnapshotRef.current, text: value };
     setText(value);
   }, []);
@@ -1077,33 +1102,54 @@ function App() {
     }
   };
 
+  // 只传本项目已显示的版本。老引擎只返回 Dashboard 时单独读取目录，不缓存失败。
+  const readProjectView = useCallback(async (root: string): Promise<OpenedProject> => {
+    const previous = lastView.current?.root === root ? lastView.current.view : undefined;
+    const value = await window.inkflow.request<Dashboard | Partial<OpenedProject>>("project.status", {
+      project_root: root, include_tree: true,
+      tree_revision: previous?.tree_revision, dashboard_revision: previous?.dashboard_revision,
+    });
+    if ("brief" in value) {
+      return { dashboard: value, tree: await window.inkflow.request<ProjectTree>("project.tree", { project_root: root }) };
+    }
+    const tree = value.tree ?? (previous && previous.tree_revision && value.tree_revision === previous.tree_revision ? previous.tree : null);
+    const dashboard = value.dashboard ?? (previous && previous.dashboard_revision && value.dashboard_revision === previous.dashboard_revision ? previous.dashboard : null);
+    if (!tree || !dashboard) throw new Error("当前进度或目录版本不完整，请刷新项目。");
+    return { ...value, tree, dashboard };
+  }, []);
+
+  // 仅接纳仍属于当前项目的视图，目录无变更时沿用原引用，保留当前选择、编辑器和展开状态。
+  const applyProjectView = useCallback((root: string, view: OpenedProject) => {
+    if (root !== projectRootRef.current) return;
+    lastView.current = { root, view };
+    setDashboard(view.dashboard);
+    setTree(view.tree);
+  }, []);
+
   // Ordinary refreshes read current data; only deferred startup recovery retries the write lock.
   const refresh = useCallback(
     async (root = projectRoot) => {
       if (!root) return;
       if (projectRefreshRef.current?.root === root) return projectRefreshRef.current.promise;
+      const generation = ++viewGeneration.current;
       const promise = (async () => {
         const params = { project_root: root };
         const opened: OpenedProject = projectRecoveryPendingRef.current === root
           ? await window.inkflow.request<OpenedProject>("project.open", params)
-          : await Promise.all([
-            window.inkflow.request<Dashboard>("project.status", params),
-            window.inkflow.request<ProjectTree>("project.tree", params),
-          ]).then(([dashboard, tree]) => ({ dashboard, tree, recovery_deferred: false }));
-        if (root !== projectRootRef.current) return;
+          : await readProjectView(root);
+        if (root !== projectRootRef.current || generation !== viewGeneration.current) return;
         if (!opened.recovery_deferred && projectRecoveryPendingRef.current === root) projectRecoveryPendingRef.current = null;
-        setDashboard(opened.dashboard);
-        setTree(opened.tree);
+        applyProjectView(root, opened);
         if (opened.canon_migration !== undefined) setCanonMigration(opened.canon_migration);
         const overview = await window.inkflow.request<CollaborationOverview>("collaboration.overview", { ...params, include_diagnostics: false });
-        if (root !== projectRootRef.current) return;
+        if (root !== projectRootRef.current || generation !== viewGeneration.current) return;
         setCollaboration(overview);
       })();
       projectRefreshRef.current = { root, promise };
       try { await promise; }
       finally { if (projectRefreshRef.current?.promise === promise) projectRefreshRef.current = null; }
     },
-    [projectRoot],
+    [projectRoot, readProjectView, applyProjectView],
   );
 
   const saveDocument = useCallback(async (quiet = false, upload?: DocumentUploadCandidate): Promise<boolean> => {
@@ -1250,8 +1296,8 @@ function App() {
       projectRecoveryPendingRef.current = opened.recovery_deferred ? root : null;
       setProjectRoot(root);
       projectRootRef.current = root;
-      setDashboard(opened.dashboard);
-      setTree(opened.tree);
+      viewGeneration.current += 1;
+      applyProjectView(root, opened);
       setConversations(catalog.items);
       setContextStatus(null);
       setCollaboration(null);
@@ -1361,8 +1407,8 @@ function App() {
           entry.run_id === `desktop-message-${item.id}` && item.message_kind === "task_revision") : undefined;
         const delivery = receipt && ({ pending: "received", prepared: "checking", applied: "applied", deferred: "deferred" } as const)[receipt.status as "pending" | "prepared" | "applied" | "deferred"];
         return [
-        { id: `${entry.id}-user`, role: "user", text: entry.user, createdAt: entry.recorded_at },
-        { id: `${entry.id}-assistant`, role: "assistant", text: entry.assistant, createdAt: entry.recorded_at,
+        { id: `${entry.id}-user`, turnId: entry.run_id, role: "user", text: entry.user, createdAt: entry.recorded_at },
+        { id: `${entry.id}-assistant`, turnId: entry.run_id, role: "assistant", text: entry.assistant, createdAt: entry.recorded_at,
           process, guidance: processGuidance(process), ...(delivery ? { guidanceDelivery: delivery } : {}) },
       ]; });
       setMessages([...mergeConversationMessages([
@@ -1698,15 +1744,15 @@ function App() {
       try {
         if (!overviewOnly && projectRecoveryPendingRef.current === projectRoot) { await refresh(projectRoot); return; }
         const params = { project_root: projectRoot };
-        const [overview, projectStatus, projectTree] = await Promise.all([
+        const generation = viewGeneration.current;
+        const [overview, view] = await Promise.all([
           window.inkflow.request<CollaborationOverview>("collaboration.overview", { ...params, include_diagnostics: false }),
-          overviewOnly ? undefined : window.inkflow.request<Dashboard>("project.status", params),
-          overviewOnly ? undefined : window.inkflow.request<ProjectTree>("project.tree", params),
+          overviewOnly ? undefined : readProjectView(projectRoot),
         ]);
-        if (!active || projectRootRef.current !== projectRoot || projectRefreshRef.current?.root === projectRoot
+        if (!active || generation !== viewGeneration.current || projectRootRef.current !== projectRoot || projectRefreshRef.current?.root === projectRoot
             || (!overviewOnly && activeRunIdRef.current)) return;
         setCollaboration(overview);
-        if (projectStatus && projectTree) { setDashboard(projectStatus); setTree(projectTree); }
+        if (view) applyProjectView(projectRoot, view);
       } catch { /* 状态查看失败不重发小说任务。 */ }
       finally { pollingProgress = false; }
     };
@@ -1715,7 +1761,7 @@ function App() {
     const progressTimer = window.setInterval(pollVisibleProgress, 15000);
     window.addEventListener("focus", pollVisibleProgress);
     return () => { active = false; window.cancelIdleCallback(initial); window.clearInterval(progressTimer); window.removeEventListener("focus", pollVisibleProgress); };
-  }, [projectRoot, projectLoading, refresh]);
+  }, [projectRoot, projectLoading, refresh, readProjectView, applyProjectView]);
 
   const batchProgressActive = Boolean(activeRunId && ((collaboration?.batches || []).some(batch => batch.run_id === activeRunId)
     // 逐章收稿长跑没有batch_id；仍需刷新旧范围进度，不能一直显示续接前的草稿状态。
@@ -1729,12 +1775,17 @@ function App() {
       if (!active || polling || !canPollWorkspace(window.document.visibilityState, window.document.hasFocus())) return;
       polling = true;
       try {
-        const [progress, projectStatus, projectTree] = await Promise.all([
+        if (projectRefreshRef.current?.root === projectRoot) return;
+        const generation = viewGeneration.current;
+        const [progress, view] = await Promise.all([
           window.inkflow.request<{ batches: BatchSummary[] }>("batch.progress", { project_root: projectRoot }),
-          window.inkflow.request<Dashboard>("project.status", { project_root: projectRoot }),
-          window.inkflow.request<ProjectTree>("project.tree", { project_root: projectRoot }),
+          readProjectView(projectRoot),
         ]);
-        if (active && activeRunIdRef.current === activeRunId && !projectRefreshRef.current) { setCollaboration((current) => current ? { ...current, batches: progress.batches } : current); setDashboard(projectStatus); setTree(projectTree); }
+        if (active && generation === viewGeneration.current && projectRootRef.current === projectRoot
+          && activeRunIdRef.current === activeRunId && !projectRefreshRef.current) {
+          setCollaboration(current => current ? { ...current, batches: progress.batches } : current);
+          applyProjectView(projectRoot, view);
+        }
       } catch { /* Live events remain visible if this optional read is busy. */ }
       finally { polling = false; }
     };
@@ -1742,7 +1793,7 @@ function App() {
     const timer = window.setInterval(() => void pollBatch(), 10000);
     window.addEventListener("focus", pollBatch);
     return () => { active = false; window.clearInterval(timer); window.removeEventListener("focus", pollBatch); };
-  }, [projectRoot, activeRunId, batchProgressActive]);
+  }, [projectRoot, activeRunId, batchProgressActive, readProjectView, applyProjectView]);
 
   // 打开文档；可选卡片定位只在保存与当前项目/导航身份检查通过后执行。
   const openDocument = async (item: TreeItem, onOpened?: () => void) => {
@@ -2048,30 +2099,72 @@ function App() {
     }
   };
 
-  // 对话回退只截断前端消息列表：user 消息回退后原文回到输入框可编辑重发，
-  // assistant 消息回退到这条之后；不改动 DIALOGUE.md、正史或 SQLite。
-  const rollbackToMessage = (messageId: string) => {
-    const index = messages.findIndex((item) => item.id === messageId);
-    if (index < 0) return;
-    const target = messages[index];
-    if (target.role === "user") {
-      setMessages((items) => items.slice(0, index));
-      setChatInput(target.text);
-      setNotice("已回退到这条消息，原话已放回输入框。已有正文和任务进度仍保留。");
-    } else {
-      setMessages((items) => items.slice(0, index + 1));
-      setNotice("已回退到这条回复。已有正文和任务进度仍保留。");
+  // 按项目和会话读取实际快照。旧消息即使还在聊天里，也不能推测它有可用的撤回点。
+  useEffect(() => {
+    setUndoRuns([]);
+    if (!projectRoot || busy || projectLoading || sharedWorkspaceRef.current) return;
+    let stale = false;
+    void window.inkflow.request<{ run_ids: string[] }>("conversation.undo.list", { project_root: projectRoot })
+      .then(value => { if (!stale) setUndoRuns(value.run_ids.slice(0, 3)); })
+      .catch(() => { if (!stale) setUndoRuns([]); });
+    return () => { stale = true; };
+  }, [projectRoot, questionConversationId, busy, projectLoading, savedText]);
+
+  /** 撤回到这一轮开始前。确认只针对预览版本，重新打开项目后以磁盘结果为准。 */
+  const undoTurn = async (runId: string) => {
+    if (busy || projectLoading || undoInFlight.current || !undoRuns.includes(runId)) return;
+    const root = projectRoot;
+    const original = messages.find(item => item.role === "user" && (item.turnId || `desktop-${item.id}`) === runId);
+    // 预览前后均核对编辑状态，防止切换窗口后旧确认覆盖新草稿。
+    const checkEditor = () => {
+      const editor = editorSnapshotRef.current;
+      if (editor.text !== editor.savedText || recoveryDraft || selectionDraft) throw new Error("请先处理尚未保存的编辑或修改候选，再撤回。");
+      if (pendingChatRef.current.some(item => item.root === root) || activeRunIdRef.current) throw new Error("请等排队中的消息处理结束后再撤回。");
+      if (projectRootRef.current !== root) throw new Error("项目已切换，未继续撤回。");
+    };
+    undoInFlight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      checkEditor();
+      const params = { project_root: root, target_run_id: runId };
+      const preview = await window.inkflow.request<TurnPreview>("conversation.undo.preview", params);
+      checkEditor();
+      const files = preview.impact;
+      // 按实际文件影响列出数量与示例，长清单不挤出原生确认框。
+      const describe = (title: string, paths: string[]) => paths.length
+        ? `${title} ${paths.length} 项\n${paths.slice(0, 5).join("\n")}${paths.length > 5 ? "\n…" : ""}` : "";
+      if (!window.confirm([
+        `撤回到这次请求之前？将一起撤回最近 ${preview.turns} 轮对话及对应的创作结果。`,
+        `已接收章节 ${preview.accepted_before} → ${preview.accepted_after}。设定移出或替换 ${preview.settings_changed} 条，恢复 ${preview.settings_restored} 条。`,
+        describe("新增内容移入回收区", files.remove_to_recoverable_trash),
+        describe("还原旧版本", files.overwrite), describe("恢复文件", files.create),
+        "任务记录、模型用量和已产生的费用保留。不会重新发送消息。",
+      ].filter(Boolean).join("\n\n"))) return;
+      checkEditor();
+      const result = await window.inkflow.request<{ turns: number; warnings?: string[] }>(
+        "conversation.undo.restore", { ...params, confirmation_token: preview.confirmation_token });
+      if (root !== projectRootRef.current) return;
+      setUndoRuns([]); setEvents([]); setSuggestedPrompts([]); setPromptUndo(null); setPromptOptimization(null);
+      await openProject(root);
+      if (root !== projectRootRef.current) return;
+      if (original) setChatInput(current => current || original.text);
+      setNotice([`已撤回 ${result.turns} 轮，恢复到本次生成前。没有自动重发。`, ...(result.warnings || [])].join("\n"));
+    } catch (cause) {
+      if (root === projectRootRef.current) setError(errorMessage(cause));
+    } finally {
+      undoInFlight.current = false;
+      setBusy(false);
     }
-    setPendingQuestions([]);
   };
 
+  /** 从历史消息再发起一次新请求，不承担撤回职责。 */
   const rerunMessage = (messageId: string) => {
     if (busy) return;
     const index = messages.findIndex((item) => item.id === messageId);
     if (index < 0) return;
     const target = messages[index];
-    setMessages((items) => items.slice(0, index));
-    setPendingQuestions([]);
+    // 重发只新增一轮，不能在没有撤回项目内容的情况下抹去原来的消息。
     void sendChat(undefined, target.text);
   };
 
@@ -2188,9 +2281,9 @@ function App() {
 
   // 普通聊天沿原队列分流；待答提交携带原题身份，不能在忙时转成另一项任务。
   const sendChat = async (event?: FormEvent, overrideMessage?: string, queuedMessage?: QueuedChatMessage, expectedQuestion?: PendingQuestionIdentity) => {
-    // Never submit against a partially restored conversation or an unknown queued-message receipt.
+    // 撤回与重载期间不追加新消息，避免把旧队列重新投递到恢复后的项目。
     event?.preventDefault();
-    if (projectLoading) return;
+    if (projectLoading || undoInFlight.current) return;
     const message = (overrideMessage ?? chatInput).trim();
     if (!message || !projectRoot || (queuedMessage && queuedMessage.root !== projectRootRef.current)) return;
     // 待答不能排进普通消息队列，也不能被当成运行中引导重新解释；原答案留在同一表单。
@@ -2912,7 +3005,7 @@ function App() {
   const conversationBatch = selectedProgressBatch?.start_chapter_no && selectedProgressBatch.end_chapter_no ? selectedProgressBatch : null;
   const liveChapterProgress = activeRunId ? longRunChapterProgress(events, activeRunId) : null;
   const batchClosing = conversationBatch?.status === "accepting" && !activeRunId;
-  const conversationProgressSummary = liveChapterProgress ? liveChapterProgress.title
+  const conversationProgressSummary = liveChapterProgress ? liveChapterProgress.overview
     : conversationBatch ? `第 ${conversationBatch.start_chapter_no ?? "?"}—${conversationBatch.end_chapter_no ?? "?"} 章 · 已保存 ${batchMilestones(conversationBatch).written} 章 · 已入正史 ${batchMilestones(conversationBatch).accepted} 章${batchClosing ? " · 收尾待完成" : ""}` : "章节进度";
   const backgroundTasks = <BackgroundTasks request={request} projectRoot={projectRoot} revision={voiceRevision} writing={busy} writingRunId={activeRunId}
     onWriting={() => { if (!workspace.layout.panels.assistant.visible) workspace.toggle("assistant"); workspace.setActive("assistant"); messagesRef.current?.scrollIntoView({ block: "nearest" }); }}
@@ -3053,9 +3146,10 @@ function App() {
             </div>
           )}
           </div>
-          <ConversationSplit key={projectRoot} ratio={workspace.layout.conversationOverviewRatio} onRatioChange={changeConversationLayout} overviewSummary={conversationProgressSummary} overview={liveChapterProgress ?
+          <ConversationSplit key={projectRoot} compact={!!liveChapterProgress} ratio={workspace.layout.conversationOverviewRatio} onRatioChange={changeConversationLayout} overviewSummary={conversationProgressSummary} overview={liveChapterProgress ?
           <section className="batch-progress-status" aria-label="本次续写进度">
             <div className="batch-progress-heading"><strong>{liveChapterProgress.title}</strong><span>连续写作</span></div>
+            <p className="chapter-progress-detail">{liveChapterProgress.detail}</p>
             <div className="batch-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={liveChapterProgress.total} aria-valuenow={liveChapterProgress.accepted} aria-label="本次续写已接受章节"><span style={{ width: `${liveChapterProgress.accepted / liveChapterProgress.total * 100}%` }} /></div>
           </section> : conversationBatch ?
           <BatchProgressStatus batches={conversationBatches} events={events} activeRunId={activeRunId} busy={busy} onAcceptBatch={(batchId) => void runWorkflow("batch_accept", { batch_id: batchId, include_suggestions: false })} /> : null}>
@@ -3081,6 +3175,7 @@ function App() {
             </div>}
             {conversationTaskMessages(visibleChatMessages, busy && activeRunRootRef.current === projectRoot ? activeRunId : null,
               runStartedAtRef.current, activeProcessSteps).map((message) => {
+              const turnId = message.turnId || message.process?.runId;
               // 新回执保留同次引导，旧历史按原消息补入口，不借当前待办猜旧章号。
               const guidance = message.role === "assistant" ? message.guidance?.nextSteps?.length ? message.guidance
                 : resultGuidance({ status: message.process?.status, reply: message.text,
@@ -3115,8 +3210,9 @@ function App() {
                     {message.id !== "welcome" && (
                       <>
                         <button type="button" className="message-action" title={message.role === "user" ? "复制消息原文，保留续接指令" : "复制这条消息的文字"} onClick={() => void copyMessageText(message)}>复制</button>
-                        <button type="button" className="message-action" disabled={busy} title={busy ? "当前任务结束后可回退" : message.role === "user" ? "回退到这里：原文放回输入框，可修改后重发" : "回退到这条回复之后，清掉后面的消息"} onClick={() => rollbackToMessage(message.id)}>回退</button>
-                        {message.role === "user" && <button type="button" className="message-action" title="清掉这条之后的消息并原样重发" disabled={busy} onClick={() => rerunMessage(message.id)}>重新运行</button>}
+                        {message.role === "assistant" && turnId && undoRuns.includes(turnId) && !busy && !projectLoading && !isDirty && !selectionDraft && !recoveryDraft &&
+                          <button type="button" className="message-action" title="预览并撤回这一轮及以后的对话与创作结果" onClick={() => void undoTurn(turnId)}>撤回</button>}
+                        {message.role === "user" && <button type="button" className="message-action" title="将原话作为新消息重发，保留此前成果" disabled={busy} onClick={() => rerunMessage(message.id)}>重新运行</button>}
                       </>
                     )}
                     <button className={`message-speak ${speakingMessageId === message.id ? "playing" : ""}`} title="朗读这条对话" aria-label="朗读这条对话" onClick={() => void speakText(message.id, readableWorkMessage(message.text, pendingSummary.work, manualJobs, message.process, message.role === "assistant"))}>{speakingMessageId === message.id ? "■" : "◖))"}</button>
@@ -3181,6 +3277,7 @@ function App() {
           {activeTab === "project" && !projectLoading && (
             <ProjectCenter
               dashboard={dashboard}
+              activeRunId={activeRunId}
               workspace={chapterWorkspace}
               tree={tree}
               request={request}
@@ -3490,9 +3587,16 @@ function recentEngineEvents(events: EngineEvent[], runId: string | null): Engine
   if (!runId) return events.slice(-200);
   const reversed = [...events].reverse();
   const kept = new Set([
-    reversed.findIndex(event => event.run_id === runId && event.stage === "long_run.progress"),
+    // 长时间流式审查可能超过 200 条事件。保留各阶段最近回执，按原时间顺序还原当前章。
+    ...["progress", "writer", "review", "accept"].map(part =>
+      reversed.findIndex(event => event.run_id === runId && event.stage === "long_run." + part)),
     reversed.findIndex(event => event.run_id === runId && !!event.dispatch_plan?.steps?.length),
     reversed.findIndex(event => event.run_id === runId && event.type === "skills.workflow.selected"),
+    reversed.findIndex(event => event.run_id === runId && event.type === "usage.attempt_finished"),
+    // 各层仅保留最近一次回执，不让长篇写作期间的模型进度挤掉准备结果。
+    ...["settings", "outline", "detail", "window", "publication", "planning"].map(part =>
+      reversed.findIndex(event => event.run_id === runId && event.stage === "preparation." + part)),
+    reversed.findIndex(event => event.run_id === runId && event.stage === "planning-v2.publish"),
   ].filter(offset => offset >= 0));
   let remaining = 200 - kept.size;
   return reversed.filter((_, offset) => {
@@ -3506,13 +3610,25 @@ function recentEngineEvents(events: EngineEvent[], runId: string | null): Engine
 /** 本次续写的收稿数来自同一运行的引擎回执，已保存批次不参与计数。 */
 function longRunChapterProgress(events: EngineEvent[], runId: string) {
   const steps = events.filter(event => event.run_id === runId);
-  const source = [...steps].reverse().find(event => event.stage === "long_run.progress")?.metadata;
+  const recent = [...steps].reverse();
+  const progress = recent.find(event => event.stage === "long_run.progress");
+  const source = progress?.metadata;
   const first = source?.start_chapter_no, last = source?.end_chapter_no, latest = source?.latest_accepted_chapter;
   if (typeof first !== "number" || typeof last !== "number" || typeof latest !== "number"
     || ![first, last, latest].every(Number.isSafeInteger) || first < 1 || last < first || latest < first - 1) return null;
   const total = last - first + 1;
   const accepted = Math.min(total, latest - first + 1);
-  return { total, accepted, title: `第 ${first === last ? first : `${first}—${last}`} 章 · 已接受 ${accepted}/${total} 章` };
+  // 只用最新章节回执。遇到暂停或重新写稿时，前一版的“正在审查”不再适用。
+  const step = recent.find(event => /^long_run\.(writer|review|accept|progress)$/.test(event.stage || ""));
+  const stopped = ["gate_stop", "waiting_user", "waiting_condition", "interrupted"].includes(progress?.status || "");
+  const current = stopped ? progress : step;
+  const summary = readableSourceText(current?.summary || "").trim();
+  const detail = accepted === total ? "本次目标章节已全部接受。"
+    : stopped ? (summary || "续写已暂停，请查看本次任务记录。")
+    : [summary, "草稿通过审查并正式接受后，进度才会增加。"].filter(Boolean).join(" · ");
+  const title = `第 ${first === last ? first : `${first}—${last}`} 章 · 已接受 ${accepted}/${total} 章`;
+  const phase = stopped ? "续写暂停" : accepted === total ? "" : summary;
+  return { total, accepted, detail, title, overview: phase ? `${title} · ${phase}` : title };
 }
 
 function BatchProgressStatus({ batches, events, activeRunId, busy = false, onAcceptBatch }: { batches: BatchSummary[]; events: EngineEvent[]; activeRunId: string | null; busy?: boolean; onAcceptBatch?: (batchId: string) => void }) {
@@ -3660,6 +3776,11 @@ function CollaborationBoard({ value, busy, resumeSupplement, onProcessAll, onWor
     const decision = item.handling === "decision" && item.kind === "manual_edit";
     return <article className={`pending-work-card ${item.handling || "blocked"}`} key={item.id} data-work-chapter={chapterOf(item) || undefined}>
       <header><strong>{pendingWorkLabel(item)}</strong><span>{({ deferred: "留待下次", running: "进行中", blocked: "需补充条件", decision: "需要你决定", local: "可本地恢复", manual: "可续核", review: "可复审", resume: "可续接" } as Record<string, string>)[item.handling || ""] || "待核对"}</span></header>
+      {item.preparation_progress?.length ? <section className="work-foundation">
+        <strong>{item.status === "paused" ? "已停止 · " : item.status === "waiting_user" ? "等待回答 · " : ""}原任务进度</strong>
+        <ul>{item.preparation_progress.map(line => <li key={line}>{line}</li>)}</ul>
+        <p>{readableSourceText(item.next_action)}</p>
+      </section> : null}
       <p className="pending-work-reason">{item.remaining_chapter_no ? `已完成到第${item.completed_through}章；还需完成第${item.remaining_chapter_no}${item.intent?.end_chapter_no && item.intent.end_chapter_no !== item.remaining_chapter_no ? `—${item.intent.end_chapter_no}` : ""}章。原任务范围和要求保留在下方详情。` : readableWorkReason(item)}</p>
       <div className="pending-work-actions">
         {item.can_process && item.handling !== "running" && <button type="button" className="primary" disabled={busy} onClick={() => onWork(item, "process")} title={resumeSupplement && item.kind === "workflow" ? "将输入框里的补充要求一并交给原任务，保留原配置与记录" : undefined}>{resumeSupplement && item.kind === "workflow" ? "带补充继续原任务" : pendingWorkLabel(item, true)}</button>}
@@ -4209,7 +4330,7 @@ type LiveRun = { id: string; steps: EngineEvent[]; method?: string; status: stri
 
 function LiveRunTimeline({ runs, onOpenReference }: { runs: LiveRun[]; onOpenReference: (reference: TraceReference) => void | Promise<void> }) {
   if (!runs.length) return null;
-  return <div className="run-list live-runs"><h3>实时运行过程</h3><p className="process-hint">这里展示公开的步骤、角色、模型、等待参数和文件引用；不会展示模型原始思考内容。</p>{runs.slice(0, 8).map((run) => <details className={`run-card live-run ${run.status}`} open={run.status === "running" || run.status === "waiting"} key={`live-${run.id}`}><summary><strong>{String(run.method ? methodLabel(run.method) : "墨流任务")}</strong><span>{run.status === "done" ? "已完成" : run.status === "failed" ? "未完成" : run.status === "cancelled" ? "已停止" : run.status === "waiting" ? "等待处理" : "进行中"}</span></summary><p>{readableSourceText(run.summary)}</p><WorkflowPlanTree steps={run.steps} /><ol className="live-timeline">{publicProcessSteps(run.steps).map((step, index) => { const metadata = step.metadata || {}; const usage = metadata.usage && typeof metadata.usage === "object" ? metadata.usage as Record<string, unknown> : null; const stepStatus = step.status || "info"; const role = String(step.role || metadata.agent_role || ""); const model = String(step.model || metadata.model || ""); const refs = step.references || []; const publicMetadata = Object.fromEntries(Object.entries(metadata).filter(([key]) => !isSensitivePresentationKey(key))); return <li className={`live-step ${stepStatus}`} key={`${step.timestamp || index}-${index}`}><div className="live-step-main"><span className="live-step-marker">{stepStatus === "completed" ? "✓" : stepStatus === "failed" ? "!" : stepStatus === "started" ? "…" : "·"}</span><div><strong>{eventLabel(step.type || step.stage)}</strong><p>{readableSourceText(step.summary || step.stage || "过程")}</p><small>{step.timestamp ? formatTime(step.timestamp) : "刚刚"}{role ? ` · ${agentRoleLabel(role)}` : ""}{model ? ` · ${model}` : ""}{usage ? ` · 输入 ${reportedTokenLabel(usage.prompt_tokens, usage.input_tokens)} / 输出 ${reportedTokenLabel(usage.completion_tokens, usage.output_tokens)} tokens` : ""}</small></div></div>{step.details && <p className="live-step-details">{readableSourceText(step.details)}</p>}{(metadata.timeout_seconds || metadata.output_policy === "model_capacity" || metadata.output_policy === "provider_default" || metadata.output_policy === "provider_required_model_limit" || metadata.request_output_limit === null || metadata.max_tokens || typeof metadata.thinking === "boolean") && <small className="live-step-meta">请求参数：{metadata.timeout_seconds ? `超时 ${String(metadata.timeout_seconds)} 秒` : ""}{metadata.output_policy === "model_capacity" ? (typeof metadata.request_output_limit === "number" ? ` · 模型可用输出空间 ${metadata.request_output_limit.toLocaleString()} tokens` : " · 按模型能力准备输出") : metadata.output_policy === "provider_required_model_limit" && typeof metadata.request_output_limit === "number" ? ` · 接口要求的模型上限 ${metadata.request_output_limit.toLocaleString()} tokens` : metadata.output_policy === "provider_default" || metadata.request_output_limit === null ? " · 接口默认输出" : metadata.max_tokens ? ` · 该次请求输出参数 ${Number(metadata.max_tokens).toLocaleString()} tokens` : ""}{typeof metadata.thinking === "boolean" ? ` · 深度推理 ${metadata.thinking ? "开启" : "关闭"}` : ""}</small>}{refs.length > 0 && <div className="settings-inline-actions">{refs.map((reference) => <button type="button" key={reference.absolute_path} disabled={!reference.exists} onClick={() => void onOpenReference(reference)}>打开 {documentLabel(reference.relative_path)}</button>)}</div>}{Object.keys(publicMetadata).length > 0 && <details><summary>查看本步说明</summary><p className="record-summary">{readableRecord(displaySafeValue(publicMetadata))}</p></details>}</li>; })}</ol><small className="live-run-footnote">可复核文件由运行记录自动发现；点击文件按钮可在本地打开。</small></details>)}</div>;
+  return <div className="run-list live-runs"><h3>实时运行过程</h3><p className="process-hint">这里展示公开的步骤、角色、模型、等待参数和文件引用；不会展示模型原始思考内容。</p>{runs.slice(0, 8).map((run) => <details className={`run-card live-run ${run.status}`} open={run.status === "running" || run.status === "waiting"} key={`live-${run.id}`}><summary><strong>{String(run.method ? methodLabel(run.method) : "墨流任务")}</strong><span>{run.status === "done" ? "已完成" : run.status === "failed" ? "未完成" : run.status === "cancelled" ? "已停止" : run.status === "waiting" ? "等待处理" : "进行中"}</span></summary><p>{readableSourceText(run.summary)}</p><WorkflowPlanTree steps={run.steps} status={run.status} /><ol className="live-timeline">{publicProcessSteps(run.steps).map((step, index) => { const metadata = step.metadata || {}; const usage = metadata.usage && typeof metadata.usage === "object" ? metadata.usage as Record<string, unknown> : null; const stepStatus = step.status || "info"; const role = String(step.role || metadata.agent_role || ""); const model = String(step.model || metadata.model || ""); const refs = step.references || []; const publicMetadata = Object.fromEntries(Object.entries(metadata).filter(([key]) => !isSensitivePresentationKey(key))); return <li className={`live-step ${stepStatus}`} key={`${step.timestamp || index}-${index}`}><div className="live-step-main"><span className="live-step-marker">{stepStatus === "completed" ? "✓" : stepStatus === "failed" ? "!" : stepStatus === "started" ? "…" : "·"}</span><div><strong>{eventLabel(step.type || step.stage)}</strong><p>{readableSourceText(step.summary || step.stage || "过程")}</p><small>{step.timestamp ? formatTime(step.timestamp) : "刚刚"}{role ? ` · ${agentRoleLabel(role)}` : ""}{model ? ` · ${model}` : ""}{usage ? ` · 输入 ${reportedTokenLabel(usage.prompt_tokens, usage.input_tokens)} / 输出 ${reportedTokenLabel(usage.completion_tokens, usage.output_tokens)} tokens` : ""}</small></div></div>{step.details && <p className="live-step-details">{readableSourceText(step.details)}</p>}{(metadata.timeout_seconds || metadata.output_policy === "model_capacity" || metadata.output_policy === "provider_default" || metadata.output_policy === "provider_required_model_limit" || metadata.request_output_limit === null || metadata.max_tokens || typeof metadata.thinking === "boolean") && <small className="live-step-meta">请求参数：{metadata.timeout_seconds ? `超时 ${String(metadata.timeout_seconds)} 秒` : ""}{metadata.output_policy === "model_capacity" ? (typeof metadata.request_output_limit === "number" ? ` · 模型可用输出空间 ${metadata.request_output_limit.toLocaleString()} tokens` : " · 按模型能力准备输出") : metadata.output_policy === "provider_required_model_limit" && typeof metadata.request_output_limit === "number" ? ` · 接口要求的模型上限 ${metadata.request_output_limit.toLocaleString()} tokens` : metadata.output_policy === "provider_default" || metadata.request_output_limit === null ? " · 接口默认输出" : metadata.max_tokens ? ` · 该次请求输出参数 ${Number(metadata.max_tokens).toLocaleString()} tokens` : ""}{typeof metadata.thinking === "boolean" ? ` · 深度推理 ${metadata.thinking ? "开启" : "关闭"}` : ""}</small>}{refs.length > 0 && <div className="settings-inline-actions">{refs.map((reference) => <button type="button" key={reference.absolute_path} disabled={!reference.exists} onClick={() => void onOpenReference(reference)}>打开 {documentLabel(reference.relative_path)}</button>)}</div>}{Object.keys(publicMetadata).length > 0 && <details><summary>查看本步说明</summary><p className="record-summary">{readableRecord(displaySafeValue(publicMetadata))}</p></details>}</li>; })}</ol><small className="live-run-footnote">可复核文件由运行记录自动发现；点击文件按钮可在本地打开。</small></details>)}</div>;
 }
 
 function ReferenceDocumentViewer({ document, onClose }: { document: DocumentData; onClose: () => void }) {
@@ -4224,24 +4345,110 @@ function workflowIcon(stage: string) {
   return "•";
 }
 
-function workflowStageState(events: EngineEvent[], stage: "plan" | "write" | "review" | "accept" | "memory"): "done" | "active" | "skip" {
-  const patterns = { plan: /controller\.(routing|routed)|workflow\.planned/, write: /writer\.|draft\.saved/, review: /reviewer\.|editor\.|review\.mode/, accept: /chapter\.(accept|accepted|accepting)/, memory: /memory\./ };
-  const relevant = events.filter(event => patterns[stage].test(`${event.type || ""} ${event.stage || ""}`));
-  if (relevant.some(event => ["completed", "accepted", "resolved"].includes(event.status || "") || /(?:^|\.)(completed|accepted|saved)$/.test(event.type || ""))) return "done";
-  return relevant.some(event => /started|running|routing|accepting/.test(`${event.type || ""} ${event.status || ""}`)) ? "active" : "skip";
+type WorkflowRow = { label: string; state: "active" | "done" | "skip" | "blocked"; note: string; detail: string };
+
+/** 同一份任务凭据用于工作表、简图和对话。阶段按最后一条对应回执判定，不从模型自述推断交付。 */
+function workflowRows(events: EngineEvent[], status: string): WorkflowRow[] {
+  const recent = [...events].reverse();
+  const planned = recent.find(event => event.task_ticket && event.dispatch_plan);
+  const ticket = planned?.task_ticket;
+  const preparation = Array.isArray(ticket?.preparation) ? ticket.preparation : [];
+  const operations = (planned?.dispatch_plan?.steps || []).map(step => String(step.operation || ""));
+  const rows: WorkflowRow[] = [];
+  const stopped = status === "cancelled" || status === "interrupted";
+  const active = status === "running";
+  const written = recent.find(event => event.stage === "long_run.progress")?.metadata;
+  const accepted = written?.latest_accepted_chapter, target = written?.end_chapter_no;
+  const reached = typeof accepted === "number" && typeof target === "number" && accepted >= target;
+  // 同一批后面的章节尚未审查时，不能用上一章的审查回执替它打勾。
+  const chapterStart = recent.findIndex(event => event.stage === "long_run.writer");
+  const chapter = chapterStart < 0 ? recent : recent.slice(0, chapterStart + 1);
+  const stage = (event: EngineEvent) => event.stage || event.type || "";
+  const stageEvent = (name: string) => recent.find(event => stage(event) === "preparation." + name);
+  /** 未记录、等待、失败分别保留；某一层已结束不等于全书已正式发布。 */
+  const add = (label: string, detail: string, event?: EngineEvent, finished = "已核对") => {
+    const code = event?.status || "";
+    const done = !!event && (["completed", "accepted", "resolved"].includes(code) || (!code && /\.(completed|accepted|saved)$/.test(stage(event))));
+    const blocked = ["failed", "interrupted", "waiting_condition", "waiting_user", "cancelled", "warning"].includes(code);
+    const state = done ? "done" : !event ? "skip" : blocked || !active ? "blocked" : "active";
+    const note = done ? finished : !event ? (active ? "待执行" : "无回执") :
+      code === "waiting_user" ? "等你决定" : stopped ? "已停止" : state === "active" ? "进行中" : "需核对";
+    rows.push({ label, state, note, detail });
+  };
+  if (planned || recent.some(event => event.type === "controller.routing")) {
+    // 桌面在收尾时会重发不带状态的同一张任务单，只能证明已识别目标。
+    add("明确目标", "核对原话、范围与执行权限。", planned ? { status: "completed" }
+      : recent.find(event => event.type === "controller.routing"), "已识别");
+  }
+  if (recent.some(event => event.type === "run.waiting_user") && !recent.some(event => event.status === "waiting_user")) {
+    rows.push({ label: "需要回答", state: "blocked", note: "等你回答", detail: "回答当前问题后接回原目标，其他工作仍按原授权处理。" });
+  }
+  if (preparation.includes("settings") || stageEvent("settings")) {
+    add("基础设定", "核对并保存有依据的设定。尚未确认的创意留在规划里。", stageEvent("settings"));
+  }
+  const publication = recent.find(event => ["preparation.publication", "planning-v2.publish"].includes(stage(event)) ||
+    (stage(event) === "preparation.planning" && event.status === "completed"));
+  if (preparation.includes("planning") || operations.includes("planning.book_outline") || publication || stageEvent("outline")) {
+    const reuse = publication?.status === "completed" ? publication : undefined;
+    add("全书大纲", "主线、卷级方向、主要高潮与结局。", stageEvent("outline") || reuse);
+    add("当前卷细纲", "本卷的事件因果、人物变化和伏笔。", stageEvent("detail") || reuse);
+    add("近期安排", "下一段的逐章目标、场景、转折和后果。", stageEvent("window") || reuse);
+    add("正式采用", "核对三层衔接和发布版本。需要你确认时，先等你决定。", publication, "已生效");
+  }
+  const loop = operations.includes("chapter.gated_loop") || !!written;
+  const batch = operations.includes("batch.draft_loop");
+  if (loop || batch || operations.includes("chapter.write")) {
+    const draft = chapter.find(event => /^(draft\.write|draft\.saved|long_run\.writer|chapter\.write|writer\.started)$/.test(stage(event)));
+    add("写作", "按生效资料写当前章，已有草稿先核对。", draft, draft?.metadata?.reused ? "沿用现稿" : "已存草稿");
+  }
+  if (loop || batch || operations.includes("chapter.review_mode")) {
+    add("正文审查", "按当前章版本核对正文，有问题先修订或补充证据。",
+      chapter.find(event => /^(long_run\.review|review|review\.mode|chapter\.review_mode|reviewer\.started)$/.test(stage(event))), "审查已结束");
+  }
+  if (loop || operations.some(op => ["chapter.accept", "batch.accept_loop"].includes(op))) {
+    const receipt = chapter.find(event => /^(chapter\.accepted|long_run\.accept|accept|chapter\.accept)$/.test(stage(event)));
+    if (receipt?.stage === "long_run.accept" && receipt.status === "warning") {
+      rows.push({ label: "记忆与接收", state: "blocked", note: "已接收，附件待核", detail: receipt.summary || "查看对应待办。" });
+    } else add("记忆与接收", "在授权范围内核对记忆和验收条件后再提交。", receipt, "已接收");
+  }
+  // 讨论、查资料、单层修改等按实际派工展示，不补出没有请求的写章、验收和记忆。
+  for (const step of planned?.dispatch_plan?.steps || []) {
+    const op = String(step.operation || "");
+    if (/^planning\.(book_outline|review_outline|volume_detail|review_detail|chapter_window|review_window)$/.test(op)
+        || ["chapter.gated_loop", "chapter.write", "chapter.review_mode", "chapter.accept", "batch.draft_loop", "batch.accept_loop"].includes(op)) continue;
+    const output = String(step.required_output || "");
+    const label = operationLabel(op);
+    const result = recent.find(event => stage(event) === op) ||
+      (operations.length === 1 ? recent.find(event => event.type === "workflow.completed") : undefined);
+    add(label === op ? output || "处理任务" : label, output || "按本次要求交付。", result, "已返回");
+  }
+  if (loop && reached) {
+    add("章节目标", "按已接受章节计数。", { status: "completed" }, "已达到");
+  }
+  return rows;
 }
 
+/** 统一显示任务状态，保留“已停止”和“等待决定”与正常完成之间的差别。 */
+function workflowStatus(run?: LiveRun): string {
+  if (!run) return "等待任务";
+  if (run.status === "waiting") return run.steps.some(event => event.type === "run.waiting_user") ? "等你回答" : "待补条件";
+  return ({ done: "本次已结束", failed: "需处理", cancelled: "已停止", running: "进行中" } as Record<string, string>)[run.status] || "待核对";
+}
+
+/** 侧栏显示同一目标的前置交付、当前阶段和具体停点。 */
 function WorkflowProgressStrip({ runs }: { runs: LiveRun[] }) {
-  const latest = runs[0];
-  const steps = [
-    { key: "plan", label: "任务规划", match: ["controller.routing", "workflow.started"] },
-    { key: "write", label: "Writer 写作", match: ["writer.started", "writer.completed"] },
-    { key: "review", label: "正文审查", match: ["reviewer.started", "reviewer.completed", "review.mode"] },
-    { key: "accept", label: "用户验收", match: ["chapter.accepted", "chapter.accept"] },
-    { key: "memory", label: "记忆服务", match: ["memory.started", "memory.completed"] },
-  ];
-  const events = latest?.steps || [];
-  return <section className="workflow-progress"><header><div><h3>本次工作流</h3><p>只显示公开阶段与明确结束记录；正史接受以当前章节为准。</p></div><strong>{latest ? (latest.status === "done" ? "本次已结束" : latest.status === "failed" ? "需处理" : latest.status === "waiting" ? "等待处理" : "进行中") : "等待任务"}</strong></header><ol>{steps.map(step => { const state = workflowStageState(events, step.key as "plan" | "write" | "review" | "accept" | "memory"); return <li className={`progress-stage ${state}`} key={step.key}><span className="progress-stage-icon">{workflowIcon(step.label)}</span><div><strong>{step.label}</strong><small>{state === "done" ? "有结束记录" : state === "active" ? latest?.status === "running" ? "正在处理" : "未确认结束" : "本次未记录"}</small></div></li>; })}</ol><p className="workflow-progress-note">阶段调用结束不等于审核通过；正文、审核与接受分别核对当前来源。</p></section>;
+  const run = runs[0];
+  const rows = workflowRows(run?.steps || [], run?.status || "");
+  const count = run && longRunChapterProgress(run.steps, run.id);
+  const objective = run?.steps.find(event => event.task_ticket)?.task_ticket?.objective;
+  return <section className="workflow-progress"><header><div><h3>本次工作流</h3>
+    <p>{typeof objective === "string" && objective ? objective : run ? "按本次任务显示实际进展。" : "发出请求后显示任务安排。"}</p>
+    {count && <p>{count.title}</p>}</div><strong>{workflowStatus(run)}</strong></header>
+    {rows.length > 0 && <ol>{rows.map((row, index) => <li className={`progress-stage ${row.state}`} key={index} title={row.detail}>
+      <span className="progress-stage-icon">{row.state === "done" ? "✓" : row.state === "blocked" ? "!" : index + 1}</span>
+      <div><strong>{row.label}</strong><small>{row.note}</small></div></li>)}</ol>}
+    {run?.summary && <p className="workflow-progress-note">{readableSourceText(run.summary)}</p>}
+  </section>;
 }
 
 // Describe the recorded request budget without substituting today's settings for a historical limit.
@@ -4363,8 +4570,10 @@ function ProcessPanel({ events, collaboration, context, provider, workspace, req
     <div className="run-list"><h3>任务计划</h3>{runs.length === 0 && <p className="empty-mini">发送需求后，这里显示本次任务的安排。</p>}{runs.slice(0, 8).map(run => {
     const planned = [...run.steps].reverse().find((step) => step.dispatch_plan?.steps?.length);
     const ticket = planned?.task_ticket || {};
-    const dispatchSteps = planned?.dispatch_plan?.steps || [];
-    const plan = dispatchSteps.length > 0 ? dispatchSteps.map((step) => `${operationLabel(String(step.operation || ""))}：${operationExplanation(String(step.operation || ""), String(step.gate || ""))}`) : run.method === "project.ideate" ? ["读取开书偏好", "构思故事方向与开篇", "展示方案，等待你选择"] : run.method === "provider.test" ? ["发送连接检查", "等待模型回答", "显示连接结果"] : ["读取任务范围与相关章节", "执行本次任务", "交付结果供你查看"];
+    const rows = workflowRows(run.steps, run.status);
+    const plan = rows.length ? rows.map(row => `${row.label} · ${row.note}　${row.detail}`)
+      : run.method === "project.ideate" ? ["读取开书偏好", "构思故事方向与开篇", "展示方案，等待你选择"]
+      : run.method === "provider.test" ? ["发送连接检查", "等待模型回答", "显示连接结果"] : ["尚未收到具体派工安排"];
     return <article className={`run-card ${run.status}`} key={run.id}><header><strong>{String(ticket.objective || methodLabel(run.method))}</strong><span>{run.status === "done" ? "已完成" : run.status === "failed" ? "未完成" : run.status === "cancelled" ? "已停止" : run.status === "waiting" ? "等待处理" : "进行中"}</span></header>{Boolean(ticket.chapter_no) && <p>章节：第 {String(ticket.chapter_no)} 章{ticket.chapter_version ? ` · v${String(ticket.chapter_version)}` : ""}；验收模式：{acceptanceModeLabel(String(ticket.acceptance_confirmation_mode || "per_chapter"))}；授权来源：{authorizationLabel(String(ticket.authorization_source || "none"))}</p>}<ol>{plan.map((step, index) => <li key={`${index}-${step}`}><span>计划 {index + 1} · {step}</span></li>)}</ol><p>{readableSourceText(run.summary)}</p>{planned?.dispatch_plan?.stop_conditions?.length ? <details><summary>停止条件</summary><ul>{planned.dispatch_plan.stop_conditions.map((item) => <li key={item}>{item}</li>)}</ul></details> : null}<small>{run.method === "project.ideate" ? "结果位置：新建小说窗口" : run.method === "provider.test" ? "结果位置：模型设置窗口" : "结果位置：中间对话区；生成文件可从左侧小说结构打开"}</small></article>;
   })}</div></div>;
 }
@@ -4380,15 +4589,14 @@ function ProcessSummaryCard({ icon, title, value, status, onOpen }: { icon: stri
   </button>;
 }
 
+/** 折叠条与详情沿用同一组回执。 */
 function CompactWorkflowStrip({ runs, onOpen }: { runs: LiveRun[]; onOpen: () => void }) {
   const latest = runs[0];
-  const status = latest ? (latest.status === "done" ? "已完成" : latest.status === "failed" ? "需处理" : latest.status === "cancelled" ? "已停止" : latest.status === "waiting" ? "等待处理" : "运行中") : "等待任务";
-  const steps = ["规划", "写作", "审查", "验收", "记忆"];
-  const events = latest?.steps || [];
-  const states = (["plan", "write", "review", "accept", "memory"] as const).map(stage => workflowStageState(events, stage));
+  const rows = workflowRows(latest?.steps || [], latest?.status || "");
   return <button type="button" className="workflow-mini-card" onClick={onOpen}>
-    <span className="workflow-mini-head"><strong>本次工作流</strong><em>{status}</em><span>详情 →</span></span>
-    <span className="workflow-mini-track" aria-hidden="true">{steps.map((step, index) => <i className={states[index] === "done" ? "done" : states[index] === "active" ? "active" : ""} key={step}><b>{states[index] === "done" ? "✓" : index + 1}</b><small>{step}</small></i>)}</span>
+    <span className="workflow-mini-head"><strong>本次工作流</strong><em>{workflowStatus(latest)}</em><span>详情 →</span></span>
+    <span className="workflow-mini-track">{rows.map((row, index) => <i className={row.state} key={index} title={row.note}>
+      <b>{row.state === "done" ? "✓" : index + 1}</b><small>{row.label}</small></i>)}</span>
   </button>;
 }
 
@@ -4416,11 +4624,12 @@ function ProcessPanelCompact({ projectRoot, collaboration, context, provider, re
   useEffect(() => {
     let active = true, loading = false;
     setUsageError("");
+    // 结算事件只用于唤醒账本读取，不能把模型本地估算当作供应商回报。
     async function refreshUsage() {
-      if (!projectRoot || loading) return;
+      if (!active || !projectRoot || loading) return;
       loading = true;
       try {
-        const value = await window.inkflow.request<CollaborationOverview["usage"]>("usage.overview", { project_root: projectRoot });
+        const value = await readCurrentUsage(projectRoot);
         if (!value || value.accounting?.available === false) throw new Error("usage unavailable");
         if (active) { setUsageSnapshot({ root: projectRoot, value }); setUsageError(""); }
       } catch {
@@ -4433,9 +4642,31 @@ function ProcessPanelCompact({ projectRoot, collaboration, context, provider, re
     const pollVisibleUsage = () => {
       if (canPollWorkspace(window.document.visibilityState, window.document.hasFocus())) void refreshUsage();
     };
-    const timer = window.setInterval(pollVisibleUsage, 5000);
+    // 一批结算只提前触发一次刷新；无事件或窗口恢复时仍由原轮询兜底。
+    let timer = window.setInterval(pollVisibleUsage, 5000);
+    let wake: number | undefined;
+    let lastWake = 0;
+    const detach = window.inkflow.onEvent(raw => {
+      const event = raw as EngineEvent;
+      if (event.type !== "usage.updated" || event.project_root !== projectRoot || wake !== undefined
+        || Date.now() - lastWake < 5000) return;
+      wake = window.setTimeout(() => {
+        wake = undefined;
+        if (!active || loading || !canPollWorkspace(window.document.visibilityState, window.document.hasFocus())) return;
+        lastWake = Date.now();
+        window.clearInterval(timer);
+        void refreshUsage();
+        timer = window.setInterval(pollVisibleUsage, 5000);
+      }, 500);
+    });
     window.addEventListener("focus", pollVisibleUsage);
-    return () => { active = false; window.clearInterval(timer); window.removeEventListener("focus", pollVisibleUsage); };
+    return () => {
+      active = false;
+      detach();
+      window.clearInterval(timer);
+      window.clearTimeout(wake);
+      window.removeEventListener("focus", pollVisibleUsage);
+    };
   }, [projectRoot, provider?.model, provider?.base_url]);
   useEffect(() => {
     if (!projectRoot || detail !== "usage") return;
@@ -4801,9 +5032,11 @@ function SettingsDialog({ initialSection = "appearance", initialRecordId = "", i
   const initialVoiceSettingsRef = useRef<VoiceSettings | null>(voiceSettings);
   useEffect(() => {
     if (!projectRoot) { setUsageSummary(null); return; }
-    void window.inkflow.request<CollaborationOverview["usage"]>("usage.overview", { project_root: projectRoot })
-      .then((value) => setUsageSummary(value || null))
-      .catch(() => setUsageSummary(null));
+    let current = true;
+    void readCurrentUsage(projectRoot)
+      .then(value => { if (current) setUsageSummary(value || null); })
+      .catch(() => { if (current) setUsageSummary(null); });
+    return () => { current = false; };
   }, [projectRoot]);
   useEffect(() => {
     setEdgeInstalling(Boolean(voiceStatus?.edge?.installing) && !["installed", "failed"].includes(String(voiceStatus?.edge?.install_status)));
@@ -5543,6 +5776,8 @@ function conversationStepNeedsAttention(step: EngineEvent): boolean {
 /** 从真实阶段选聊天进展，传输和配置回执留在运行详情。 */
 function isConversationWorkStep(step: EngineEvent): boolean {
   if (!isPublicProcessStep(step) || step.stage === "run" || step.stage === "long_run") return false;
+  // 发出请求后不再停在准备阶段。流式计数只出现在当前状态，不刷满历史步骤。
+  if (["model.request.started", "model.recovering", "model.stream.finished"].includes(step.type || "")) return true;
   if (conversationStepNeedsAttention(step)) return true;
   const routine = /^(?:usage\b|task[._]settings(?:[._]|$)|model\.|skills\.|writer\.(?:expression_context|guides)\b|review\.(?:rules|settings_index_revalidated)\b|session\.(?:context|intent|route|dispatch)\b|controller\.(?:routed|routing|route_output)\b|workflow\.(?:planned|started|completed)$|run\.(?:started|completed)$|conversation\.progress_reply$)/;
   return !routine.test(step.type || "") && !routine.test(step.stage || "")
@@ -5583,11 +5818,17 @@ function conversationRunFocus(steps: EngineEvent[]): { current?: EngineEvent; te
     text = conversationStepText(step, visible);
     if (text) { current = step; break; }
   }
-  const last = visible.at(-1);
-  if (last?.type === "model.stream.progress" && (!current || !conversationStepNeedsAttention(current))) {
-    const idle = Number(last.metadata?.idle_ms);
-    const transport = idle >= 30000 || !current ? readableStreamProgress(last.metadata) : "";
-    if (transport) return { current: last, text: transport };
+  // 仅沿当前工作步骤之后寻找传输回执，忽略夹在中间的用量事件和上一步的迟到状态。
+  for (let index = visible.length - 1; index >= 0; index--) {
+    const step = visible[index];
+    if (step === current || current && conversationStepNeedsAttention(current)) break;
+    if (step.type !== "model.stream.progress" || (current?.role && step.role && current.role !== step.role)) continue;
+    const transport = readableStreamProgress(step.metadata);
+    if (transport) {
+      const label = step.role ? agentRoleLabel(step.role) : "";
+      return { current: step, text: label ? label + " · " + transport : transport };
+    }
+    break;
   }
   return { current, text: text || "正在处理当前任务…" };
 }
@@ -5611,6 +5852,9 @@ const ProcessDisclosure = memo(function ProcessDisclosure({ startedAt, finishedA
   const running = status === "running" && !finishedAt;
   const label = running ? "正在处理" : /waiting|interrupted|needs_input|gate_stop/.test(status) ? "等待下一步" : status === "failed" ? "本次未完成" : status === "cancelled" ? "已停止" : ["completed", "accepted", "resolved", "target_reached"].includes(status) ? "已完成" : "本次进展";
   const visible = useMemo(() => open ? publicProcessSteps(steps) : [], [open, steps]);
+  // 同一条尝试回执同时带本地整理和服务商用量。历史任务没有新字段时不补算命中。
+  const receipt = useMemo(() => [...visible].reverse().find(step =>
+    step.type === "usage.attempt_finished" && step.stage === "usage.receipt"), [visible]);
   const updates = useMemo(() => {
     const latest: string[] = [];
     for (let index = visible.length - 1; index >= 0 && latest.length < 8; index--) {
@@ -5625,6 +5869,9 @@ const ProcessDisclosure = memo(function ProcessDisclosure({ startedAt, finishedA
     <summary><span>{label}<ProcessDuration startedAt={startedAt} finishedAt={finishedAt} running={running} /></span><span className="process-triangle" aria-hidden="true">›</span></summary>
     {open && <div className="process-overview">
       {updates.length > 0 && <ul className="live-progress-messages" aria-label="近期进展">{updates.map(text => <li key={text}><p>{text}</p></li>)}</ul>}
+      {receipt && <div className="process-reason"><strong>最近一次模型请求</strong>
+        <p>{receipt.summary}</p>
+      </div>}
       {visible.length || reasoning?.length ? <ProcessDiagnostics steps={steps} visible={visible} reasoning={reasoning} /> : <p className="process-hint">暂无公开进展。</p>}
     </div>}
   </details>;
@@ -5638,7 +5885,7 @@ const ProcessDiagnostics = memo(function ProcessDiagnostics({ steps, visible, re
     <summary>运行详情</summary>
     {open && <div className="process-body">
       <SkillStatusSummary steps={steps} />
-      <WorkflowPlanTree steps={steps} />
+      <WorkflowPlanTree steps={steps} status={status} />
       <SkillProcessDetails steps={steps} />
       {reasoning.length > 0 && <ul className="reasoning-list">{reasoning.map((line, index) => <li key={index}>{readableConversationText(readableSourceText(line))}</li>)}</ul>}
       {visible.length > limit && <button type="button" onClick={() => setLimit(value => value + 24)}>查看更早的步骤</button>}
@@ -5653,20 +5900,28 @@ const ProcessDiagnostics = memo(function ProcessDiagnostics({ steps, visible, re
 });
 
 // 作者按需查看安排；默认不展开任务树，职责和执行门禁仍由原工作流负责。
-function WorkflowPlanTree({ steps }: { steps: EngineEvent[] }) {
+function WorkflowPlanTree({ steps, status }: { steps: EngineEvent[]; status: string }) {
   const planned = [...steps].reverse().find(step => step.dispatch_plan?.steps?.length);
-  const plan = planned?.dispatch_plan?.steps;
-  if (!plan?.length) return null;
-  const first = planned?.task_ticket?.chapter_no;
-  const last = planned?.task_ticket?.end_chapter_no;
+  const rows = workflowRows(steps, status);
+  if (!planned || !rows.length) return null;
+  const ticket = planned.task_ticket;
+  const first = ticket?.chapter_no, last = ticket?.end_chapter_no;
+  const scope = typeof first === "number" ? `第 ${first}${typeof last === "number" && last !== first ? `—${last}` : ""} 章`
+    : typeof last === "number" ? `到第 ${last} 章` : "";
   return <details className="workflow-plan-tree">
-    <summary><strong>任务安排</strong><small>{plan.length} 步</small></summary>
-    {typeof first === "number" && <p className="workflow-target">本次处理：第 {first}{typeof last === "number" && last !== first ? `—${last}` : ""} 章</p>}
-    <ol aria-label="工作流任务树">{plan.map((step, index) => <li key={index}>
-      <strong>{operationLabel(String(step.operation || ""))}</strong>
-      {typeof step.role === "string" && step.role !== "engine" && <small>{agentRoleLabel(step.role)}</small>}
-      <p>{operationExplanation(String(step.operation || ""), String(step.gate || ""))}</p>
+    <summary><strong>任务安排</strong><small>{rows.length} 步</small></summary>
+    {typeof ticket?.objective === "string" && <p className="workflow-target">{ticket.objective}</p>}
+    {scope && <p className="workflow-target">本次范围 · {scope}</p>}
+    <ol aria-label="工作流任务树">{rows.map((row, index) => <li key={index}>
+      <strong>{row.label}</strong><small>{row.note}</small><p>{row.detail}</p>
     </li>)}</ol>
+    <details><summary>查看具体分工与执行条件</summary>
+      <ol>{(planned.dispatch_plan?.steps || []).map((step, index) => <li key={index}>
+        <strong>{operationLabel(String(step.operation || ""))}</strong>
+        {typeof step.role === "string" && step.role !== "engine" && <small>{agentRoleLabel(step.role)}</small>}
+        <p>{operationExplanation(String(step.operation || ""), String(step.gate || step.required_output || ""))}</p>
+      </li>)}</ol>
+    </details>
   </details>;
 }
 
@@ -5903,15 +6158,23 @@ async function withDeadline<T>(request: Promise<T>, ms: number, message: string)
 }
 function currentChapter(path?: string): number | null { const match = path?.match(/chapter_(\d+)/); return match ? Number(match[1]) : null; }
 function tabLabel(tab: Tab): string { return ({ project: "项目", library: "章节与伏笔", editor: "正文", chapter: "章工位", review: "审查", references: "参考", listen: "听读", process: "协作台" })[tab]; }
-function eventLabel(value?: string): string { return ({ "run.started": "任务开始", "run.completed": "任务完成", "run.failed": "任务失败", "run.cancelled": "任务已停止", "run.waiting_user": "等待你回答", "run.waiting_condition": "等待条件", "recovery.waiting": "自动等待项目空闲", "workflow.waiting_user": "等待你回答", "workflow.waiting_condition": "已保存断点", "model.stream.progress": "模型接收进度", "model.stream.finished": "模型接收结束", "model.stream.interrupted": "模型连接中断", "model.recovering": "模型步骤自修复", "run.steered": "已接收人工引导", "workflow.started": "工作流启动", "workflow.planned": "真实任务单", "workflow.completed": "工作流完成", "workflow.conflict": "正在处理分歧", "controller.routing": "理解你的要求", "coordinator.model.started": "墨宝正在理解你的要求", "writer.started": "开始创作", "writer.completed": "创作内容已返回", "editor.started": "开始审读", "reviewer.started": "开始审查", "workflow.stage": "工作流阶段", "outline.model": "整理故事大纲", "voice.asr.install.queued": "语音输入已进入后台安装", "voice.asr.install.progress": "语音输入安装进度", "voice.asr.install.failed": "语音输入安装失败", "provider.testing": "模型连接" } as Record<string, string>)[value || ""] || (value && /^[a-z_]+[.:-]/i.test(value) ? /^writer/.test(value) ? "写作处理" : /^(?:editor|reviewer|review)/.test(value) ? "审查核对" : /^memory/.test(value) ? "记忆整理" : /^coordinator|controller|session/.test(value) ? "任务协调" : "处理过程" : value) || "处理过程"; }
+function eventLabel(value?: string): string { return ({ "run.started": "任务开始", "run.completed": "任务完成", "run.failed": "任务失败", "run.cancelled": "任务已停止", "run.waiting_user": "等待你回答", "run.waiting_condition": "等待条件", "recovery.waiting": "自动等待项目空闲", "workflow.waiting_user": "等待你回答", "workflow.waiting_condition": "已保存断点", "usage.attempt_finished": "上下文与请求用量", "model.request.started": "已开始请求模型", "model.stream.progress": "模型接收进度", "model.stream.finished": "模型接收结束", "model.stream.interrupted": "模型连接中断", "model.recovering": "模型步骤自修复", "run.steered": "已接收人工引导", "workflow.started": "工作流启动", "workflow.planned": "真实任务单", "workflow.completed": "工作流完成", "workflow.conflict": "正在处理分歧", "controller.routing": "理解你的要求", "coordinator.model.started": "墨宝正在理解你的要求", "writer.started": "开始创作", "writer.completed": "创作内容已返回", "editor.started": "开始审读", "reviewer.started": "开始审查", "workflow.stage": "工作流阶段", "outline.model": "整理故事大纲", "voice.asr.install.queued": "语音输入已进入后台安装", "voice.asr.install.progress": "语音输入安装进度", "voice.asr.install.failed": "语音输入安装失败", "provider.testing": "模型连接" } as Record<string, string>)[value || ""] || (value && /^[a-z_]+[.:-]/i.test(value) ? /^writer/.test(value) ? "写作处理" : /^(?:editor|reviewer|review)/.test(value) ? "审查核对" : /^memory/.test(value) ? "记忆整理" : /^coordinator|controller|session/.test(value) ? "任务协调" : "处理过程" : value) || "处理过程"; }
 function agentRoleLabel(value: string): string { return ({ coordinator: "墨宝", writer: "创作", editor: "编辑", reviewer: "专项审查", memory_keeper: "记忆整理", engine: "工作引擎", user: "你" } as Record<string, string>)[value] || value; }
 // Use action wording shared by task cards and the conversation's progress list.
-function operationLabel(value: string): string { return ({ "status.read": "查看当前进度", "chapter.read": "读取当前稿件", "source.search": "查找相关来源", "plan.preview": "查看生效规划", "plan.generate": "安排后面的故事", "plan.outline": "整理章节大纲", "settings.update": "调整设置", "chapter.write": "写好这一章", "chapter.review_mode": "检查这一章", "chapter.revise": "按意见修改", "chapter.accept": "收进正文", "batch.draft_loop": "一章一章写完并检查", "batch.accept_loop": "把通过检查的章节收进正文", "arc.audit": "回看这一篇的线索与收尾" } as Record<string, string>)[value] || value; }
+/** 将工作表中实际的操作翻译成作者能核对的任务名称。 */
+function operationLabel(value: string): string { return ({
+  "chapter.gated_loop": "按目标逐章写作和审查", "planning.book_outline": "全书大纲",
+  "planning.review_outline": "大纲审核", "planning.volume_detail": "当前卷细纲",
+  "planning.review_detail": "细纲审核", "planning.chapter_window": "近期章节安排",
+  "planning.review_window": "规划审核与发布", "setting.collection.manage": "设定管理",
+  "setting.update": "修订设定", "idea.brainstorm": "创意提案", "work.pending": "核对待办",
+  "knowledge.query": "查阅本书资料", "status.read": "查看当前进度", "chapter.read": "读取当前稿件", "source.search": "查找相关来源", "plan.preview": "查看生效规划", "plan.generate": "安排后面的故事", "plan.outline": "整理章节大纲", "settings.update": "调整设置", "chapter.write": "写好这一章", "chapter.review_mode": "检查这一章", "chapter.revise": "按意见修改", "chapter.accept": "收进正文", "batch.draft_loop": "一章一章写完并检查", "batch.accept_loop": "把通过检查的章节收进正文", "arc.audit": "回看这一篇的线索与收尾" } as Record<string, string>)[value] || value; }
 
 // Preserve raw gates in the event record while keeping routine progress readable.
 function operationExplanation(operation: string, fallback: string): string {
   return ({
-    "chapter.write": "接着前文和你的要求写草稿；还没有小纲时，先把这一章写出来，再检查是否合理。",
+    "chapter.write": "先核对写前要求、有效规划和已有正文，准备就绪后写当前章。",
+    "chapter.gated_loop": "先完成本次约定的前置工作。逐章检查并按原授权接收，达到终点就停。",
     "chapter.review_mode": "看看情节是否接得上、人物是否合理，有疑问就对照前文核实。",
     "chapter.revise": "按已经核实的问题修改，保留没有问题的部分。",
     "chapter.accept": "这一版检查通过、相关记忆整理好后，按你的确认方式收进正文。",

@@ -409,13 +409,25 @@ class ProjectDatabase:
             raise ValueError("项目需要先确认“正史正文数据库备份与升级”，才能修改或恢复正史。")
 
     def set_metadata(self, key: str, value: Any) -> None:
+        """单条元数据沿用批量写入契约。"""
+        self.set_metadata_many({key: value})
+
+    def set_metadata_many(self, values: dict[str, Any]) -> None:
+        """一次提交同一产物的多个索引。仅在本次调用内复用同一对象的序列化结果。"""
+        if not values:
+            return
+        encoded = {}
+        rows = []
+        now = utc_now()
+        for key, value in values.items():
+            if id(value) not in encoded:
+                encoded[id(value)] = json_dumps(value, indent=None)
+            rows.append((key, encoded[id(value)], now))
         with self.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO metadata(key, value_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-                """,
-                (key, json_dumps(value, indent=None), utc_now()),
+            connection.executemany(
+                """INSERT INTO metadata(key, value_json, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
+                rows,
             )
             connection.commit()
 
@@ -508,9 +520,14 @@ class ProjectDatabase:
     def planning_source_impact(self) -> dict[str, Any]:
         """Report stale future material without changing accepted chapters."""
         current = self.planning_source_hashes()
-        plan_basis = self.get_metadata("current_plan_source_hashes", {})
-        detail_basis = self.get_metadata("story_detail_outline_hash")
-        accepted = self.accepted_chapters()
+        # 只显示保留章数，避免按章联查记忆补丁并加载全书摘要。
+        with self.connect() as connection:
+            basis = {row["key"]: json.loads(row["value_json"]) for row in connection.execute(
+                """SELECT key,value_json FROM metadata WHERE key IN
+                   ('current_plan_source_hashes','story_detail_outline_hash','current_plan_text_hash')""")}
+            accepted_count = connection.execute("SELECT COUNT(*) FROM chapters WHERE status='accepted'").fetchone()[0]
+        plan_basis = basis.get("current_plan_source_hashes", {})
+        detail_basis = basis.get("story_detail_outline_hash")
         affected = []
         if detail_basis and current["OUTLINE.md"] != detail_basis:
             affected.append("剧情细纲需按新版大纲核对")
@@ -521,7 +538,7 @@ class ProjectDatabase:
         else:
             changed = []
         plan_path = self.path.parent.parent / "PLAN.md"
-        plan_text_hash = self.get_metadata("current_plan_text_hash")
+        plan_text_hash = basis.get("current_plan_text_hash")
         plan_file_changed = bool(plan_text_hash and plan_path.is_file()
                                  and content_hash(plan_path.read_text(encoding="utf-8")) != plan_text_hash)
         if plan_file_changed:
@@ -529,7 +546,7 @@ class ProjectDatabase:
         return {
             "changed_sources": changed,
             "affected": affected,
-            "accepted_chapters_preserved": len(accepted),
+            "accepted_chapters_preserved": accepted_count,
             "plan_file_changed": plan_file_changed,
             "next_step": "只核对受影响的细纲和未来安排；已接受正文不自动改写。" if affected else "依据与当前计划一致。",
         }
@@ -816,10 +833,14 @@ class ProjectDatabase:
             connection.commit()
             return cursor.rowcount == 1
 
-    def get_chapter(self, chapter_no: int) -> dict[str, Any] | None:
+    def get_chapter(self, chapter_no: int, *, include_content: bool = False) -> dict[str, Any] | None:
+        """按需在同一条查询中读取版本和原文，避免将两次查询间改动过的内容拼在一起。"""
+        if include_content:
+            self._require_canonical_content_schema()
+        body = ", chapter.content_text" if include_content else ""
         with self.connect() as connection:
             row = connection.execute(
-                """SELECT chapter.chapter_no,chapter.title,chapter.status,chapter.version,
+                f"""SELECT chapter.chapter_no,chapter.title,chapter.status,chapter.version,
                           chapter.path,chapter.content_hash,
                           CASE WHEN chapter.status='accepted' AND chapter.version>1
                                      AND (patch.committed_at IS NULL OR patch.committed_at<>chapter.updated_at)
@@ -827,7 +848,7 @@ class ProjectDatabase:
                           CASE WHEN chapter.status='accepted' AND chapter.version>1
                                      AND (patch.committed_at IS NULL OR patch.committed_at<>chapter.updated_at)
                                THEN 1 ELSE 0 END AS summary_stale,
-                          chapter.updated_at,chapter.accepted_at
+                          chapter.updated_at,chapter.accepted_at{body}
                    FROM chapters AS chapter
                    LEFT JOIN memory_patches AS patch ON patch.chapter_no=chapter.chapter_no
                    WHERE chapter.chapter_no=?""",
@@ -851,25 +872,40 @@ class ProjectDatabase:
             ).fetchall()
         return [int(row["chapter_no"]) for row in rows]
 
-    def recent_accepted_chapters(self, before_chapter: int, limit: int = 3) -> list[dict[str, Any]]:
+    def recent_accepted_chapters(self, before_chapter: int, limit: int = 3, *,
+                                 include_content: bool = False) -> list[dict[str, Any]]:
+        """先限制范围再读正文。旧库缺列时仍须确认升级，不把未迁移状态当作正文为空。"""
+        rows = self.accepted_chapters(before_chapter=before_chapter, include_content=include_content,
+                                      recent_limit=limit)
+        if include_content and rows and "content_text" not in rows[0]:
+            self._require_canonical_content_schema()
+            # 若另一进程已在查询后完成升级，也不能把无列的旧行当作升级后的结果。
+            raise ValidationGateError("读取前文章节期间正史结构已变化，请重新核对当前版本。")
+        return rows
+
+    def chapter_identities(self, *, include_reviews: bool = False) -> dict[str, list]:
+        """一次读出引导和工具交接所需的身份，不用逐章装载审查附件或正文。
+
+        这里只提供导览依据。复用或接受时仍由引擎读取完整报告、来源和检查覆盖。
+        """
+        review_columns = ", r.id, r.chapter_version, r.verdict" if include_reviews else ""
+        review_join = """LEFT JOIN (
+            SELECT reviews.id, reviews.chapter_no, reviews.chapter_version, reviews.verdict
+            FROM reviews JOIN (SELECT chapter_no, MAX(id) AS latest FROM reviews GROUP BY chapter_no) last
+            ON reviews.id=last.latest
+        ) r ON c.status='draft' AND c.chapter_no=r.chapter_no""" if include_reviews else ""
+        result: dict[str, list] = {"chapters": [], "drafts": []}
+        if include_reviews:
+            result["reviews"] = []
         with self.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT chapter.chapter_no,chapter.title,chapter.status,chapter.version,chapter.path,
-                       chapter.content_hash,
-                       CASE WHEN chapter.version>1 AND (patch.committed_at IS NULL OR patch.committed_at<>chapter.updated_at)
-                            THEN NULL ELSE chapter.summary END AS summary,
-                       CASE WHEN chapter.version>1 AND (patch.committed_at IS NULL OR patch.committed_at<>chapter.updated_at)
-                            THEN 1 ELSE 0 END AS summary_stale,
-                       chapter.updated_at,chapter.accepted_at
-                FROM chapters AS chapter
-                LEFT JOIN memory_patches AS patch ON patch.chapter_no=chapter.chapter_no
-                WHERE chapter.status='accepted' AND chapter.chapter_no < ?
-                ORDER BY chapter.chapter_no DESC LIMIT ?
-                """,
-                (before_chapter, limit),
-            ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+            rows = connection.execute(f"""SELECT c.chapter_no,c.status,c.version,c.content_hash{review_columns}
+                FROM chapters c {review_join} WHERE c.status IN ('accepted','draft') ORDER BY c.chapter_no""")
+            for row in rows:
+                draft = row["status"] == "draft"
+                result["drafts" if draft else "chapters"].append([row["chapter_no"], row["version"], row["content_hash"]])
+                if include_reviews and draft and row["id"] is not None:
+                    result["reviews"].append([row["chapter_no"], row["id"], row["chapter_version"], row["verdict"]])
+        return result
 
     def latest_accepted_chapter_no(self) -> int:
         with self.connect() as connection:
@@ -890,12 +926,17 @@ class ProjectDatabase:
             ).fetchall()
         return [int(row["chapter_no"]) for row in rows]
 
-    def accepted_chapters(self, *, include_content: bool = False, before_chapter: int | None = None) -> list[dict[str, Any]]:
-        """在同一读快照中批量获取已接受章及其版本；正文只在确有需要时读取。"""
+    def accepted_chapters(self, *, include_content: bool = False, before_chapter: int | None = None,
+                          recent_limit: int | None = None) -> list[dict[str, Any]]:
+        """按需读取已接受正文。最近窗口取末尾指定数量，和全书查询一样按章号正序返回。"""
         with self.connect() as connection:
             columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(chapters)")} if include_content else set()
             body = ", chapter.content_text" if "content_text" in columns else ""
             boundary = " AND chapter.chapter_no<?" if before_chapter is not None else ""
+            ordering = " DESC LIMIT ?" if recent_limit is not None else ""
+            params = [before_chapter] if before_chapter is not None else []
+            if recent_limit is not None:
+                params.append(recent_limit)
             rows = connection.execute(
                 f"""SELECT chapter.chapter_no,chapter.title,chapter.status,chapter.version,chapter.path,
                           chapter.content_hash,
@@ -906,10 +947,10 @@ class ProjectDatabase:
                           chapter.updated_at,chapter.accepted_at{body}
                    FROM chapters AS chapter
                    LEFT JOIN memory_patches AS patch ON patch.chapter_no=chapter.chapter_no
-                   WHERE chapter.status='accepted'{boundary} ORDER BY chapter.chapter_no""",
-                (before_chapter,) if before_chapter is not None else (),
+                   WHERE chapter.status='accepted'{boundary} ORDER BY chapter.chapter_no{ordering}""",
+                params,
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in (reversed(rows) if recent_limit is not None else rows)]
 
     def narrative_history_rows(self, before_chapter: int, *, connection=None) -> list[dict[str, Any]]:
         if connection is None:
@@ -1033,6 +1074,22 @@ class ProjectDatabase:
     def latest_review(self, chapter_no: int) -> ReviewReport | None:
         record = self.latest_review_record(chapter_no)
         return record["report"] if record else None
+
+    def latest_review_sources(self, lower: int, upper: int) -> list[list]:
+        """批量读取工具断点所需的报告身份。仍按原契约核验报告，不为查询身份装载覆盖附件。"""
+        with self.connect() as connection:
+            rows = connection.execute("""
+                SELECT r.chapter_no,r.id,r.chapter_version,r.data_json,r.role_protocol_version,r.review_role
+                FROM reviews r JOIN (
+                    SELECT MAX(id) AS latest FROM reviews WHERE chapter_no BETWEEN ? AND ? GROUP BY chapter_no
+                ) selected ON r.id=selected.latest ORDER BY r.chapter_no
+            """, (lower, upper))
+            result = []
+            for row in rows:
+                _adapt_stored_record(dict(row))
+                report = ReviewReport.model_validate_json(row["data_json"])
+                result.append([row["chapter_no"], row["id"], row["chapter_version"], report.source_hash])
+        return result
 
     def latest_review_record(self, chapter_no: int) -> dict[str, Any] | None:
         with self.connect() as connection:
@@ -2585,24 +2642,43 @@ class ProjectDatabase:
         return pair_id
 
     def get_cached_embedding(self, source_id: str, model: str, expected_hash: str) -> list[float] | None:
+        """兼容单个来源的向量查询。"""
+        return self.cached_embeddings(model, {source_id: expected_hash}).get(source_id)
+
+    def cached_embeddings(self, model: str, expected: dict[str, str]) -> dict[str, list[float]]:
+        """分块读取同模型向量，命中须同时匹配本次候选来源和实际文本哈希。"""
+        if not expected:
+            return {}
+        found = {}
+        ids = list(expected)
         with self.connect() as connection:
-            row = connection.execute(
-                "SELECT vector_json,content_hash FROM retrieval_embeddings WHERE source_id=? AND model=?",
-                (source_id, model),
-            ).fetchone()
-        if row is None or row["content_hash"] != expected_hash:
-            return None
-        return [float(value) for value in json.loads(row["vector_json"])]
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in connection.execute(
+                    f"SELECT source_id,content_hash,vector_json FROM retrieval_embeddings WHERE model=? AND source_id IN ({marks})",
+                    (model, *chunk),
+                ):
+                    if expected[row["source_id"]] == row["content_hash"]:
+                        found[row["source_id"]] = [float(value) for value in json.loads(row["vector_json"])]
+        return found
 
     def cache_embedding(self, source_id: str, model: str, source_hash: str, vector: list[float]) -> None:
+        """兼容单条向量写入。"""
+        self.cache_embeddings(model, [(source_id, source_hash, vector)])
+
+    def cache_embeddings(self, model: str, vectors: list[tuple[str, str, list[float]]]) -> None:
+        """同一次编码的向量批量落库；模型计算与序列化期间不占有数据库写锁。"""
+        if not vectors:
+            return
+        now = utc_now()
+        rows = [(identity, model, digest, json_dumps(vector, indent=None), now)
+                for identity, digest, vector in vectors]
         with self.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO retrieval_embeddings(source_id,model,content_hash,vector_json,updated_at) VALUES (?,?,?,?,?)
-                ON CONFLICT(source_id,model) DO UPDATE SET content_hash=excluded.content_hash,vector_json=excluded.vector_json,updated_at=excluded.updated_at
-                """,
-                (source_id, model, source_hash, json_dumps(vector, indent=None), utc_now()),
-            )
+            connection.executemany(
+                """INSERT INTO retrieval_embeddings(source_id,model,content_hash,vector_json,updated_at) VALUES (?,?,?,?,?)
+                   ON CONFLICT(source_id,model) DO UPDATE SET content_hash=excluded.content_hash,
+                   vector_json=excluded.vector_json,updated_at=excluded.updated_at""", rows)
             connection.commit()
 
     def record_retrieval_feedback(
@@ -2728,30 +2804,21 @@ class ProjectDatabase:
             connection.commit()
         return result
 
-    def project_status(self) -> dict[str, Any]:
+    def project_status(self, *, chapter_counts: dict[str, int] | None = None,
+                       open_thread_count: int | None = None) -> dict[str, Any]:
+        """仪表盘已有核过的目录和线索时直接采用，其他调用方仍从数据库读取计数。"""
         with self.connect() as connection:
-            chapter_counts = {
-                row["status"]: row["count"]
-                for row in connection.execute(
-                    "SELECT status, COUNT(*) AS count FROM chapters GROUP BY status"
-                ).fetchall()
-            }
-            fact_count = connection.execute(
-                "SELECT COUNT(*) AS count FROM facts WHERE status='active'"
-            ).fetchone()["count"]
-            open_thread_count = connection.execute(
-                "SELECT COUNT(*) AS count FROM plot_threads WHERE status IN ('open','advanced','delayed')"
-            ).fetchone()["count"]
-            plan_count = connection.execute(
-                "SELECT COUNT(*) AS count FROM plans WHERE status='active'"
-            ).fetchone()["count"]
-            provisional_memory_count = connection.execute(
-                "SELECT COUNT(*) AS count FROM provisional_memory_patches WHERE status='active'"
-            ).fetchone()["count"]
+            if chapter_counts is None:
+                chapter_counts = {row["status"]: row["count"] for row in connection.execute(
+                    "SELECT status, COUNT(*) AS count FROM chapters GROUP BY status")}
+            counts = connection.execute("""
+                SELECT (SELECT COUNT(*) FROM facts WHERE status='active') AS active_facts,
+                       COALESCE(?, (SELECT COUNT(*) FROM plot_threads
+                            WHERE status IN ('open','advanced','delayed'))) AS open_threads,
+                       (SELECT COUNT(*) FROM plans WHERE status='active') AS plan_records,
+                       (SELECT COUNT(*) FROM provisional_memory_patches WHERE status='active') AS provisional_memory_patches
+            """, (open_thread_count,)).fetchone()
         return {
             "chapters": chapter_counts,
-            "active_facts": fact_count,
-            "open_threads": open_thread_count,
-            "plan_records": plan_count,
-            "provisional_memory_patches": provisional_memory_count,
+            **dict(counts),
         }

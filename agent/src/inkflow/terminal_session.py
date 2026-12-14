@@ -21,7 +21,8 @@ from .preferences import (preference_section, PREFERENCE_USE_CONTRACT, PREFERENC
                           active_preference_decisions)
 from .config import Settings, save_user_settings, apply_creation_preset
 from .craft import AUTHOR_VOICE_CONTRACT
-from .coordinator import ACCEPTANCE_PATTERN, Coordinator, NO_ACCEPTANCE_PATTERN, authorized_chapter_tools
+from .coordinator import (ACCEPTANCE_PATTERN, Coordinator, NO_ACCEPTANCE_PATTERN, authorized_chapter_tools,
+                          preparation_for, requested_preparation, WRITING_GOALS)
 from .grilling import (GRILL_CONTRACT, GRILL_GOAL_ACTIONS, GRILL_QUESTION_GUIDANCE, PLANNING_ACTIONS,
                        grill_active, grill_stop, grill_planning_request, grill_planning_candidate, constrain_grill)
 from .engine import InkFlowEngine, _saved_length_reference_requested, _editor_extra_review_binding, _memory_extra_review_binding
@@ -39,9 +40,11 @@ from .conversation_scope import active_conversation, conversation_key, conversat
 from .task_settings import active_task_settings, use_task_settings
 from .trace import TraceRecorder
 from .runtime import COMPLETION_ATTEMPT_LIMIT, RunBudgetExceeded, RunRuntime, active_runtime
-from .role_protocol import AGENT_ROLES, new_task_mode
+from .role_protocol import AGENT_ROLES, new_task_mode, requested_collaboration_mode
 from .provider import ProviderResult, create_provider
-from .utils import atomic_write_text, content_hash, estimate_tokens, json_dumps, workflow_failure_reason, workflow_result_status, workflow_result_summary
+from .utils import (atomic_write_text, content_hash, estimate_tokens, json_dumps, review_result_summary, workflow_failure_reason,
+                    workflow_outcome, workflow_result_status, workflow_result_summary,
+                    same_review_version, same_acceptance_version)
 
 # 仅兼容旧界面已经发出的答案；新回答不再拼接这段执行指令。
 _LEGACY_ANSWER_SUFFIX = "请结合这些答案继续理解原来的目标；如果此前已经明确要求执行且信息足够，就继续原任务，否则先总结你理解到的方案。"
@@ -87,7 +90,10 @@ when可选always、draft_missing、revision_needed、review_needed、ready_to_ac
 - “先别收进去”“这次不要验收”“别自动接受”“我想先看看”都是本轮硬性禁止验收；无论保存设置是什么，都只能选择不带 accept 的动作。用户问“你们怎么配合的”是要求把交接与证据讲清楚，不是授权多做一步。
 - 一条消息有多个目标时，区分本次执行范围与后续目标。“这次只保存局部改稿，之后再续接批次”本次只修订指定章节，不得为了覆盖后续目标选择整批生成或审核；后续目标保留供下次续接。没有这种停点时，可选择覆盖当前目标的已有工作流。流程是参考路径，结合当前产物和可用工具选择必要步骤，工具权限、来源、版本和正式提交条件始终有效。
 - 明确要求先同步或修订已有大纲/细纲、接着逐章写到终点并收进正史时，使用continue_run保留完整原话和写作终点；planning_instruction由应用绑定已授权原话，引擎先完成所指规划的审核发布，再连续写作。仅说“按现有细纲写”不额外修改规划；明确“先只做规划，正文以后再说”仍只做规划。回答规划待答只是补充原规划，不缩小原完结终点。
-- 用户明确要求写正文时，单章、批次与连续写作都直接进入正文工作流。大纲、细纲、章节卡及预计章数用作参考；缺小纲由 Writer 在本次正文中安排具体情节，优先沿用实际前文、作者要求和有效资料。先在原授权内自行查资料、修复可解决的冲突并继续剩余目标；只有会改变成品的关键取舍或作者独有的信息才提问。真实前文缺失、版本变更及正式提交仍须核对。
+- 按作者要拿到的成品和先后关系理解原话。先区分讨论、查缺、创作、修改、审核与采用，再区分必须先交付的成果、最终目标、明确停点和禁止事项。不要把前置工作只写在摘要里。普通委托不自动授权接收正文。
+- “把基础都做好”“开书准备都安排好”包含有来源的人物与世界设定、全书方向、当前卷细纲、近期章节安排。仅做准备时选择 redesign_story，文字中提到未来的篇幅不等于现在写正文。明确还要写章时按作者权限选择单章、批次或逐章目标，保留写作终点和全部前置要求。不要把“先写5章节”误解成只写第五章。按现有材料写、只改一层或明确不做某项时不得扩大。
+- 结合现有书籍要求和已有成果找出真正影响后续的未决选择，例如核心规则边界、主角动机、首个回报与长线代价。需要先问或作者点名提问时用 clarification_questions，每题给针对本书的可选方向、取舍和答后安排。已有答案不重复问，明确委托时自行决定可逆细节。若执行入口无法表达特定先后顺序，先询问如何拆分，不能静默丢掉目标。
+- 仅在用户没有要求先做正式准备时，单章、批次与连续写作才直接进入正文工作流。大纲、细纲、章节卡及预计章数用作参考；缺小纲由 Writer 在本次正文中安排具体情节，优先沿用实际前文、作者要求和有效资料。先在原授权内自行查资料、修复可解决的冲突并继续剩余目标；只有会改变成品的关键取舍或作者独有的信息才提问。真实前文缺失、版本变更及正式提交仍须核对。
 
 可选 action 的语义固定如下：
 - chat：寒暄、闲聊、情绪表达、与创作无关的日常提问（如“晚上好”“我该怎么称呼你”），或用户明显只想聊天。conversation_reply 以墨宝口吻直接、完整地回应，不进入工作流、不说跑题、不催促干活。
@@ -205,19 +211,6 @@ TERMINAL_ROUTER_SYSTEM += (
 
 
 _SENSITIVE_PATTERN = re.compile(r"\b(?:sk|tp|ttp)-[A-Za-z0-9_-]{12,}\b")
-_EXPLICIT_COLLABORATION_MODE = re.compile(
-    r"^\s*请?\s*(?:开启|使用|切换到|切换回|按|用)\s*"
-    r"(日常协作|按需加强|全面协作|日常|审查加强|记忆加强|深度|特殊五角色|五角色)(?:模式)?(?=\s|[，,：:]|审|复|检|$)"
-)
-_COLLABORATION_MODE_NAMES = {
-    "日常协作": "everyday", "按需加强": "adaptive", "全面协作": "full_specialist",
-    "日常": "everyday",
-    "审查加强": "review_boost",
-    "记忆加强": "memory_boost",
-    "深度": "deep",
-    "特殊五角色": "full_specialist",
-    "五角色": "full_specialist",
-}
 _NO_OPTIONAL_QUESTION_PATTERN = re.compile(
     r"(?:直接|马上|立刻)(?:开始|执行|写|做)|(?:不用|不要|别|不必)再?问|由你决定|你看着办|你自己决定|替我拿主意"
 )
@@ -301,6 +294,28 @@ def _preserved_outline_volume_window_request(text: str) -> bool:
     return detail_requested and bool(re.search(window_name, text))
 
 
+def _planning_input_for_resume(request: str, instruction: str, published: dict[str, Any]) -> str:
+    """区分发布前的规划答复和发布后的写作补充。只有原请求或完整答复边界可匹配旧回执。"""
+    marker = "\n作者对当前问题的补充："
+    _, sep, supplement = instruction.partition(marker)
+    full = request + sep + supplement
+    saved_hash = published.get("binding", {}).get("instruction_hash")
+    if not saved_hash or not sep:
+        return full
+    for cut in re.finditer(re.escape(marker), full[len(request):]):
+        boundary = len(request) + cut.start()
+        if content_hash(full[:boundary]) != saved_hash:
+            continue
+        # 明确要求改变规划时不能套用旧版。其余回答仍完整送给写作与审查，后面照常检查快照、范围和正式版。
+        addition = full[boundary + len(marker):]
+        if (_requests_upper_plan_edit(addition) or _focused_recent_plan_request(addition)
+                or "planning" in requested_preparation(addition)
+                or re.search(r"(?:重排|修改|调整|重做|重写|修订|更换).{0,12}(?:规划|章纲|章节安排)", addition)):
+            return full
+        return full[:boundary]
+    return full
+
+
 def _suggestions_forbidden(intent: TerminalIntent, *, user_message: str | None = None) -> bool:
     """Recognize only result recommendations, never prohibit normal review work."""
     if intent.question_strategy == "grill":
@@ -361,7 +376,7 @@ def _accepted_local_tails(response: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _with_waiting_guidance(response: dict[str, Any], *, chapter_no: int | None = None) -> dict[str, Any]:
-    """Lift actual workflow causes without reading arbitrary model artifacts."""
+    """优先展示当前门禁、具体停点和已保存回执，不把模型自述或规划目标当作完成结果。"""
     if workflow_result_status(response) not in {"waiting_user", "waiting_condition", "failed"}:
         return response
     tails = _accepted_local_tails(response)
@@ -374,6 +389,7 @@ def _with_waiting_guidance(response: dict[str, Any], *, chapter_no: int | None =
     placeholders = {"等待你的选择", "等待用户选择", "等待条件满足后继续", "需要用户确认", "任务未完成", "先完成当前版本的选择"}
 
     def specific(value: Any) -> str:
+        """跳过通用状态占位，保留下层已有的具体说明。"""
         if not isinstance(value, str) or not value.strip():
             return ""
         parts = [part.strip() for part in re.split(r"[：:。！!\n]", value) if part.strip()]
@@ -402,7 +418,18 @@ def _with_waiting_guidance(response: dict[str, Any], *, chapter_no: int | None =
         reason = next((specific(card.get("question")) for card in cards
                        if isinstance(card, dict) and specific(card.get("question"))), "")
     if not reason:
-        reason = "当前步骤尚未完成，具体等待原因尚未返回；请展开本次运行记录核对。"
+        # 汇总节点可能只带了状态。依据实际断点区分作者待答、模型未通过、来源不足和未分类的阻塞。
+        verdict = next((node.get("verdict") for node in nodes if node.get("verdict")
+                        in ("unknown", "insufficient_context", "patch", "revise", "replan")), None)
+        reason = {"unknown": "本次审查尚未得出可靠结论，需核对原报告和依据。",
+                  "insufficient_context": "现有资料不足以支持审查结论，需查看缺失的来源。",
+                  "patch": "审查要求局部修订，需对照报告核对修改位置。",
+                  "revise": "审查要求修订，当前版本还需根据报告复核。",
+                  "replan": "审查要求核对规划，需先确认与当前目标的分歧。"}.get(verdict, "")
+        if not reason:
+            reason = ("当前任务需要你回答问题或确认选择，请查看待答卡片。"
+                      if workflow_result_status(response) == "waiting_user" else
+                      "当前步骤尚未完成，具体等待原因尚未返回；请展开本次运行记录核对。")
     actual_chapter = next((number for value in nodes
         if isinstance(number := value.get("stopped_at_chapter") or value.get("chapter_no"), int)
         and not isinstance(number, bool) and number > 0), None)
@@ -412,8 +439,11 @@ def _with_waiting_guidance(response: dict[str, Any], *, chapter_no: int | None =
     if actual_chapter is None:
         mentioned = list(dict.fromkeys(int(value) for value in re.findall(r"第\s*(\d+)\s*章", reason)))
         actual_chapter = mentioned[0] if len(mentioned) == 1 else None
-    stopped = next((value for value in nodes if value.get("gate") or value.get("stop_reason")), {})
+    stopped = next((value for value in nodes if value.get("gate") or value.get("stop_reason")),
+                   next((value for value in nodes if value.get("step")), {}))
     next_action = specific(stopped.get("next_action")) or specific(response.get("next_action"))
+    if not next_action:
+        next_action = next((action for node in nodes if (action := specific(node.get("next_action")))), "")
     guidance = {**response, "reason": reason, "reply": specific(response.get("reply")) or reason,
                 "next_action": next_action or "在协作台的待办与收尾查看当前原因，再从未完成的步骤继续。"}
     if actual_chapter:
@@ -507,7 +537,8 @@ _PENDING_TASK_ACTIONS = {
 
 
 def _resumable_intent(intent: TerminalIntent) -> bool:
-    return intent.action in _PENDING_TASK_ACTIONS or (intent.action == "story_settings_manage" and (
+    """写前依赖和原生产任务共同保存，不能答完问题后丢失单章任务。"""
+    return intent.action in _PENDING_TASK_ACTIONS or bool(preparation_for(intent)) or (intent.action == "story_settings_manage" and (
         intent.setting_change.get("operation") in {"audit", "record_save", "record_supplement", "record_merge"}
         or (intent.setting_change.get("operation") == "collection_create_many"
             and intent.setting_change.get("populate_records") is True)))
@@ -630,9 +661,8 @@ def _revision_local_only(intent: TerminalIntent) -> bool | None:
 
 def _unresolved_revision_receipt(step: Any, chapter: dict | None, review: dict | None) -> dict | None:
     """同版审查未定时说明尚未执行修订，先交作者选择，不把跳过当成保存失败反复送审。"""
-    if (step.operation != "chapter.revise" or step.when != "revision_needed" or not chapter or not review
-            or review["chapter_version"] != chapter["version"]
-            or review["report"].source_hash != chapter["content_hash"] or review["report"].verdict != "unknown"):
+    if (step.operation != "chapter.revise" or step.when != "revision_needed"
+            or not same_review_version(chapter, review) or review["report"].verdict != "unknown"):
         return None
     number, digest = chapter["chapter_no"], chapter["content_hash"]
     return {"step": step.operation, "result": {"status": "waiting_user", "skipped": True,
@@ -1159,6 +1189,12 @@ class TerminalSession:
                         and project.db.accepted_chapter_numbers(first, last) == list(range(first, last + 1))
                         and not TerminalSession._accepting_batch_id(project, pending.get("task_id"), first, last)):
                     return None
+        # “继续，但不要做规划”改变了工作范围，须重新理解，不能作为旧任务里的文风补充。
+        addition = text[match.end():]
+        if requested_preparation(saved.get("user_message") or "") and re.search(
+                r"(?:不要|先别|只做|只写|改成|改为|跳过|不用|不做|先不|取消).{0,12}(?:基础|规划|大纲|细纲|设定|正文|章节|提问|写|章)"
+                r"|(?:规划|设定|正文|大纲|细纲).{0,4}(?:不用|不要|跳过|取消|不动|先不)", addition):
+            return None
         endpoints = {int(item.group(1)) for item in _CHAPTER_END_PATTERN.finditer(text)}
         start, end = TerminalSession._explicit_chapter_range(text)
         if (len(endpoints) > 1 or (endpoints and endpoints != {saved.get("end_chapter_no")})
@@ -1742,6 +1778,11 @@ class TerminalSession:
         reference = Coordinator.workflow_reference(intent.action)
         # 已有流程提供实际交付；讨论只补全想法，不能在展示中承诺自动写稿。
         outputs = list(dict.fromkeys(step["output"] for step in reference["default_steps"]))
+        preparation = preparation_for(intent)
+        if "planning" in preparation:
+            outputs.insert(0, "全书大纲、当前卷细纲和近期安排")
+        if "settings" in preparation:
+            outputs.insert(0, "基础设定核对结果")
         next_step = ("根据选择继续讨论并整理方案。" if intent.action in {"chat", "discuss", "ideate"}
             else "先核对已有结果与当前版本，只补尚未完成的部分，交付：" + "、".join(outputs) + "。")
         missing = "、".join(_FIELD_LABELS.get(field, field) for field in intent.missing_fields)
@@ -1853,7 +1894,7 @@ class TerminalSession:
                 "candidate_run_id": result.get("candidate_run_id"),
                 "question": "三层规划已经审核通过，要让这份候选成为当前正式规划吗？",
                 "why_it_matters": "确认后会复核来源并发布；暂不采用时正式修订号保持不变。",
-                "after_answer": ("采用后接着完成原定的正文范围。" if intent.action == "continue_run"
+                "after_answer": ("采用后接着完成原定的正文范围。" if intent.action in WRITING_GOALS
                                  else "采用后显示当前生效的版本。"),
                 "selection": "single", "options": [
                     {"id": "planning-publish-yes", "label": "确认正式采用这版规划", "description": "来源仍有效时发布为新的正式修订版。", "kind": "choice"},
@@ -1881,9 +1922,9 @@ class TerminalSession:
                 task = project.db.get_metadata(conversation_key("pending_creation_task"), {})
                 if (isinstance(task, dict) and task.get("status") == "waiting_user"
                         and task.get("task_id") == pending.get("snapshot_task_id")
-                        and task.get("intent", {}).get("action") in {"redesign_story", "continue_run"}):
+                        and task.get("intent", {}).get("action") in WRITING_GOALS | {"redesign_story"}):
                     project.db.set_metadata(conversation_key("pending_creation_task"), {**task,
-                        "status": "waiting_condition" if task["intent"]["action"] == "continue_run" else "completed"})
+                        "status": "waiting_condition" if task["intent"]["action"] in WRITING_GOALS else "completed"})
                     for item in project.pending_work():
                         if (item["kind"] == "workflow" and item.get("run_id") == task.get("run_id")
                                 and item["source"].get("task_id") == task.get("task_id")
@@ -1991,8 +2032,7 @@ class TerminalSession:
                 reply = "好，这次不继续这项安排。原稿和已有进度都保留；以后你明确提出时再处理。"
                 self._append_dialogue_entry(project, text, reply, "用户不回答或不继续；本地处理，未请求模型")
             return {"status": "completed", "reply": reply, "question_declined": True, "suggested_prompts": []}
-        explicit_mode = _EXPLICIT_COLLABORATION_MODE.match(text)
-        requested_mode = _COLLABORATION_MODE_NAMES[explicit_mode.group(1)] if explicit_mode else None
+        requested_mode = requested_collaboration_mode(text)
         if active_task_settings.get() is None:
             child_run = f"terminal-{uuid4().hex}"
             child_scope = await asyncio.to_thread(self.prepare_saved_length_task, project, text, child_run)
@@ -2050,7 +2090,7 @@ class TerminalSession:
             finally:
                 self.engine = previous_engine
                 active_runtime.reset(runtime_token)
-        if explicit_mode:
+        if requested_mode is not None:
             task_scope = active_task_settings.get()
             if not task_scope.matches_collaboration_request(requested_mode):
                 return {
@@ -2622,7 +2662,7 @@ class TerminalSession:
                         accepted = project.db.latest_accepted_chapter_no()
                         planning_anchor = accepted if all(number > accepted for number in selected) else first
                         raw_intent = raw_intent.model_copy(update={
-                            "action": "redesign_story", "chapter_no": planning_anchor,
+                            "action": "redesign_story", "chapter_no": planning_anchor or 1,
                             "end_chapter_no": last, "operation_instruction": text,
                             "authorization": "approved" if re.search(
                                 r"^(?:墨宝[，,]\s*)?(?:请|现在|继续)", text.strip()
@@ -2696,7 +2736,8 @@ class TerminalSession:
             # 普通创作待答只解释补充，不能被重新路由成小范围的单次改稿或新批次。
             creation_answer = bool(pending and pending.get("route_answer") and pending_question and previous_intent
                 and previous_intent.authorization == "approved"
-                and previous_intent.action in _CHAPTER_ACTIONS | {"batch_draft", "batch_draft_accept", "continue_run"}
+                and (previous_intent.action in _CHAPTER_ACTIONS | {"batch_draft", "batch_draft_accept", "continue_run"}
+                     or previous_intent.action == "redesign_story" and preparation_for(previous_intent))
                 and previous_intent.question_strategy == "clarify"
                 and pending_question.get("questions") and all(card.get("id", "").startswith("question-")
                     for card in pending_question["questions"]))
@@ -2723,6 +2764,19 @@ class TerminalSession:
                     return response
                 raw_intent = self._bind_creation_answer(previous_intent, raw_intent, pending_question, text)
                 resolution_text = previous_intent.user_message or previous_intent.operation_instruction
+                if pending_question["questions"][0].get("id") == "question-preparation":
+                    # 语义推测只触发提问。必须把作者实际回答绑定到原目标，不能直接执行模型猜出的新增权限。
+                    answer = raw_intent.operation_instruction.rsplit("\n作者对当前问题的补充：", 1)[-1].strip()
+                    if not requested_preparation(answer) and not re.search(
+                            r"不新增准备工作|只写正文|直接写|不用准备|跳过准备|按现有|沿用现有", answer):
+                        trace.finish(status="waiting_user", summary="写前工作范围仍待确认，未写章。")
+                        return {"status": "waiting_user", "needs_clarification": True,
+                            "reply": "请明确要先准备哪些成果，或选择沿用现有资料。原任务保留，尚未写章。",
+                            "questions": pending_question["questions"], "pending_question_id": pending_question["id"]}
+                    combined = f"{previous_intent.user_message}\n写前范围答复：{answer}"
+                    if len(combined) > 4000:
+                        raise ValidationGateError("原话与答复过长，请缩短写前范围答复。原目标仍保留。")
+                    raw_intent = raw_intent.model_copy(update={"user_message": combined, "planning_instruction": ""})
             if (pending_question and raw_intent.response_kind == "question_answer"
                     and raw_intent.pending_question_id == pending_question["id"]
                     and any(card.get("id") == "review-evidence-choice" for card in pending_question.get("questions", []))
@@ -2739,6 +2793,16 @@ class TerminalSession:
             if (pending is None and raw_intent.action in {"batch_draft", "batch_draft_accept", "batch_repair", "batch_accept"}
                     and raw_intent.batch_id and raw_intent.batch_id not in text):
                 raw_intent = raw_intent.model_copy(update={"batch_id": None})
+            # 审核候选的身份只从已绑定的待答恢复，不能让新任务的模型响应直接指定采用。
+            if (raw_intent.action in WRITING_GOALS - {"continue_run"}
+                    and requested_preparation(pending["intent"].get("user_message", "") if pending else resolution_text)):
+                bound = pending["intent"].get("checkpoint_id") if pending and not pending.get("route_answer") else None
+                raw_intent = raw_intent.model_copy(update={"checkpoint_id": bound})
+            # 恢复旧任务时从原话恢复依赖，不能仅凭“继续”或模型摘要新增/丢掉准备工作。
+            if pending and not pending.get("route_answer") and pending.get("intent"):
+                original_request = pending["intent"].get("user_message", "")
+                if requested_preparation(original_request) and raw_intent.action in WRITING_GOALS | {"redesign_story"}:
+                    raw_intent = raw_intent.model_copy(update={"user_message": original_request})
             intent, routing_response = self._resolve_intent(project, resolution_text, raw_intent)
             intent = constrain_grill(intent, text, grill_pending, grill_goal)
             if grill_resumed and intent.action == "continue_run":
@@ -3202,7 +3266,9 @@ class TerminalSession:
                     async with project_write_lock(project.root):
                         for work in project.pending_work():
                             if work["kind"] == "workflow" and work.get("run_id") == runtime.run_id:
-                                project.update_pending_work(work["id"], resolution=failure or response.get("next_action", ""),
+                                # 本轮已完成时使用实际回执，不能沿用上次中断时留下的重试提示。
+                                resolution = workflow_result_summary(response) if outcome == "completed" else failure or response.get("next_action", "")
+                                project.update_pending_work(work["id"], resolution=resolution,
                                     progress={"status": outcome, "action": intent.action,
                                               "steps": [{"step": step.get("step"), "status": workflow_result_status(step),
                                                          "reason": workflow_failure_reason(step)} for step in response.get("steps", [])]})
@@ -3513,6 +3579,7 @@ class TerminalSession:
     async def _recover_failed_workflow(self, project: InkFlowProject, intent: TerminalIntent,
             ticket: TaskTicket, dispatch: DispatchPlan, response: dict[str, Any], trace: TraceRecorder, *,
             consume_steering: Callable[[], Awaitable[list[str]]] | None = None) -> dict[str, Any]:
+        """仅恢复有可行下一步的原任务，已失效的审查不能交给模型反复重试。"""
         outcome = workflow_result_status(response)
         if (dispatch.selection_source == "agent" or intent.action == "pending_work"
                 or outcome not in {"failed", "waiting_condition"} or response.get("questions")):
@@ -3531,7 +3598,8 @@ class TerminalSession:
             return response | {"coordinator_recovery": {"status": "not_run",
                 "reason": "规划候选须在原规划节点定点修订；正文复审不能修复规划，未增加外围模型调用。"}}
         scope = active_task_settings.get()
-        if (intent.action == "continue_run" and (intent.planning_instruction or _requests_upper_plan_edit(intent.user_message))
+        if (intent.action in WRITING_GOALS and (intent.planning_instruction or preparation_for(intent)
+                or _requests_upper_plan_edit(intent.user_message))
                 and scope and not project.db.get_metadata("continue_planning:" + scope.task_id, {})):
             return response | {"coordinator_recovery": {"status": "not_run",
                 "reason": "前置规划尚未发布，沿原规划候选定点处理，不调用外围Coordinator诊断或正文复审。"}}
@@ -3547,6 +3615,9 @@ class TerminalSession:
             raise ValidationGateError("故障任务的原配置快照不一致，不能换当前配置恢复。")
         nodes = self._recovery_nodes(response)
         failed = next((item for item in nodes if item["status"] != "completed"), {})
+        if any(item.get("error_type") == "ReviewDraftChanged" for item in nodes):
+            return response | {"status": "waiting_condition", "coordinator_recovery": {"status": "not_run",
+                "reason": "原待审稿已失效，旧结果不再适用，保留当前文件和任务进度。"}}
         if failed.get("error_type") in {"ProjectBusyError", "ProjectAccessError"}:
             return response | {"coordinator_recovery": {"status": "not_run",
                 "reason": "本地写入占用或文件访问故障由原节点等待和续接；需先核本地条件，不额外调用模型诊断或重放写作。"}}
@@ -3576,15 +3647,9 @@ class TerminalSession:
             and latest_review["report"].source_hash == current_chapter["content_hash"]
             and latest_review["report"].evidence_recovery.get("attempted"))
         if same_round_recovery and (node == "engine.review_mode" or node == "batch_repair" and intent.batch_review_only):
-            evidence = latest_review["report"].evidence_recovery
-            reason = "同版审查已完成有界补读，仍有必要依据缺口，已停止外围重审。"
-            detail = evidence.get("error") or "；".join(evidence.get("remaining_gaps", []))
-            if not detail:
-                detail = "；".join(str(value.get("error") or "；".join(value.get("remaining_gaps", [])))
-                    for value in evidence.get("roles", {}).values()
-                    if value.get("error") or value.get("remaining_gaps"))
-            if detail:
-                reason += "原因：" + str(detail)
+            # 复核入口与首次审核使用相同公开摘要，避免将原始错误、内部编号、长引文塞入对话。
+            report = latest_review["report"]
+            reason = review_result_summary({**report.model_dump(mode="json"), "chapter_no": failure_chapter})
             return response | {"status": "waiting_condition", "reply": reason,
                 "coordinator_recovery": {"status": "not_run", "reason": reason},
                 "next_action": "查看本章当前报告和补读失败记录，修复具体来源或模型输出条件后，从原责任节点续接。"}
@@ -3823,7 +3888,8 @@ class TerminalSession:
         async with project_write_lock(project.root):
             self._store_recovery_record(project, key, record)
             if len(record["attempts"]) >= attempt_limit:
-                next_action = f"本步已使用{attempt_limit}次尝试，请先修复具体缺项，再从中断处继续；已完成的审核不重做。"
+                next_action = (f"本步已用完 {attempt_limit} 次尝试。请查看上方停下的原因，处理后继续原任务。"
+                               "已完成的审核会保留。")
             elif exhausted:
                 next_action = "本步已用完原授权尝试，请先修复具体输出或来源条件，再按原任务定点续接；新增模型尝试须明确授权。"
             elif recovery_questions:
@@ -3850,7 +3916,10 @@ class TerminalSession:
             return {"status": "completed", "session": {"route": "model_info", "cost": "无需模型调用"},
                     "reply": f"我是墨宝，这段对话当前配置使用的模型是 {model}。",
                     "model": model}
-        if normalized in {"状态", "项目状态", "当前状态", "当前进度", "进度"}:
+        # 整句只问进度时本地返回；带创作动作、解释或选择的复合要求仍按原会话处理。
+        if normalized in {"状态", "项目状态", "当前状态", "当前进度", "进度"} or (
+                re.fullmatch(r"(?:请|帮我|请帮我)?(?:查看|看看|查询|显示|看一下)?(?:本书|这本书|项目|当前项目)的?(?:当前)?(?:状态|进度)", question)
+                and not self._pending_question(project)):
             return {
                 "session": {"route": "status", "cost": "无需模型调用"},
                 "result": self.engine.status(project.root),
@@ -4264,7 +4333,8 @@ class TerminalSession:
                 and TerminalSession._question_answer_matches(text, cards[0], "确认正式采用这版规划")):
             candidate = cards[0].get("candidate_run_id")
             previous = TerminalIntent.model_validate(pending_question["intent"])
-            if previous.action == "continue_run" and previous.authorization == "approved":
+            if (previous.authorization == "approved" and (previous.action == "continue_run"
+                    or previous.action in WRITING_GOALS and "planning" in preparation_for(previous))):
                 if not candidate:
                     raise ValidationGateError("这份待答未绑定待采用的规划版本。请重新打开原任务核对候选。")
                 # 采用是原任务中的一个步骤，不能把写作范围替换成单独的发布请求。
@@ -4458,6 +4528,7 @@ class TerminalSession:
                 })
 
         if (_requests_upper_plan_edit(message) and not preserved_volume_window
+                and set(requested_preparation(message)) != {"settings", "planning"}
                 and intent.action in {"plan", "outline", "plan_next_arc", "redesign_story"}
                 and not re.search(r"先聊|讨论一下|能不能|会不会|不要执行", message)):
             boundary = project.db.latest_accepted_chapter_no()
@@ -4488,7 +4559,20 @@ class TerminalSession:
             and re.search(r"生成|制定|重设|重做|重构|设计|规划|整理", message)
             and not re.search(r"先聊|讨论|能不能|会不会|不要执行|先别|暂不|只(?:做|改|生成|整理)|(?:按|根据|参考|沿用|基于)(?:已有|现有|当前|生效)?(?:的)?(?:全书)?大纲", message)
         )
-        if complete_planning and not preserved_volume_window and intent.action in {"plan", "outline", "plan_next_arc", "story_setting_edit", "redesign_story"}:
+        # 作者用“基础都做好”指代整套交付时，仍走三层规划原入口。只聊、单层和只写正文不扩大。
+        foundation = requested_preparation(message)
+        full_setup = (set(foundation) == {"settings", "planning"} and intent.authorization == "approved"
+                      and intent.question_strategy != "grill" and not intent.planning_revision_no)
+        planning_actions = {"plan", "outline", "plan_next_arc", "story_setting_edit", "redesign_story"}
+        if full_setup:
+            planning_actions.add("story_settings_manage")
+        if full_setup and intent.action in WRITING_GOALS and re.search(
+                r"(?:先别|暂时不|先不|暂不|不要|不用|无需|不必)(?:动笔|写(?:正文|章节|草稿))|正文.{0,5}(?:之后再|以后再|下次再|先不写)", message):
+            # 作者只要前期准备，即使路由模型同时填了写作终点也不能跨过停点。
+            intent = intent.model_copy(update={"action": "redesign_story", "tool_steps": [],
+                "chapter_no": None, "end_chapter_no": None, "target_characters": None,
+                "batch_id": None, "requested_outcome": "先完成设定和三层规划，停在正文之前。"})
+        if (complete_planning or full_setup) and not preserved_volume_window and intent.action in planning_actions:
             boundary = project.db.latest_accepted_chapter_no()
             start, end = self._explicit_chapter_range(message)
             anchored_ranges = [match for pattern in (_CHAPTER_FROM_TO_PATTERN, _CHAPTER_RANGE_PATTERN)
@@ -4507,8 +4591,10 @@ class TerminalSession:
                 })
                 return unresolved, self._clarification_response(unresolved, fallback="完整三层规划与指定的局部范围需要区分。")
             intent = intent.model_copy(update={
-                "action": "redesign_story", "chapter_no": boundary,
-                "end_chapter_no": end or intent.end_chapter_no or boundary + self.engine.settings.planning_window_chapters,
+                # 对外范围从第一章开始。无正史的空起点留在规划内部，待答反序列化也不会把 0 当章号。
+                "action": "redesign_story", "chapter_no": boundary or 1,
+                "end_chapter_no": end or (None if full_setup else intent.end_chapter_no)
+                    or boundary + self.engine.settings.planning_window_chapters,
                 "operation_instruction": message, "document_kind": "none", "setting_change": {},
                 "alternative_action": None if intent.alternative_action in {"plan", "outline", "plan_next_arc", "story_setting_edit", "redesign_story"} else intent.alternative_action,
                 "missing_fields": [item for item in intent.missing_fields if item not in {"chapter_no", "end_chapter_no", "chapter_range", "document_kind", "setting_change"}],
@@ -4567,6 +4653,27 @@ class TerminalSession:
                     batch_id=matching_batches[0], operation_instruction=message,
                     visible_reason=f"沿原批次配置，只局部修订第 {explicit_start} 章；其余正文保留，本步不续写。")
                 missing.difference_update({"chapter_no", "end_chapter_no", "chapter_range", "batch_id"})
+        # 区分“先写5章节”的数量、“写第5章”的单章和“写到第5章”的终点。
+        # 已绑定任务、显式范围或多个数量交给原范围逻辑，不能因回答或恢复再次向后平移。
+        quantities = list(re.finditer(
+            r"(?:^|[，。！？；,\s]|然后|接着|就是|再|先)(?:先|再)?(?:续写|写|创作)(?:出|完)?\s*(前)?\s*([1-9]\d{0,3})\s*章(?:节)?"
+            r"(?=$|[\s，。！？；,、]|的?正文|的?草稿|吧|但|然后|之前|再)", message))
+        if (len(quantities) == 1 and intent.response_kind == "new_task" and action in WRITING_GOALS
+                and intent.authorization == "approved" and not intent.batch_id and not intent.quality_stages
+                and not intent.target_characters and explicit_start is None and explicit_end is None
+                and not re.search(r"不(?:要|用|是|必)?(?:先|再)?写|先别写|只(?:讨论|规划)|假如|比如|举例|[“「‘]", message)):
+            amount = int(quantities[0][2])
+            first = project.db.latest_accepted_chapter_no() + 1
+            if quantities[0][1] and first != 1:
+                return intent, self._clarification_response(intent, fallback="前面已有接受章节。你要处理开头的原稿，还是从下一章续写指定数量？")
+            explicit_start, explicit_end = first, first + amount - 1
+            if amount > 1 and action in _CHAPTER_ACTIONS:
+                if "review" in intent.forbidden_actions or intent.tool_steps:
+                    return intent, self._clarification_response(intent, fallback="本次写作数量和单章工具安排不同，请确认要按哪一段执行。")
+                action = "batch_draft_accept" if action == "write_review_accept" else "batch_draft"
+                updates["action"] = action
+            updates.update(chapter_no=first, end_chapter_no=explicit_end)
+            missing.difference_update({"chapter_no", "chapter_range", "end_chapter_no", "target"})
         endpoints = {int(item.group(1)) for item in _CHAPTER_END_PATTERN.finditer(message)}
         writing_actions = {"batch_draft", "batch_draft_accept", "batch_repair", "continue_run",
                            "write_draft", "write_review", "write_review_accept", "revise_draft", "revise_review", "revise_review_accept"}
@@ -4772,6 +4879,38 @@ class TerminalSession:
                 resolved,
                 fallback="我已经理解大致目标，但还缺少执行所需的信息。",
             )
+
+        # 自由表达可能只在协调者的语义归纳中体现依赖。原话没有足够依据时先问，
+        # 不把模型摘要当授权，也不把有先后关系的任务压缩成直接写章。
+        if (resolved.action in WRITING_GOALS and resolved.authorization == "approved"
+                and resolved.response_kind == "new_task" and not preparation_for(resolved)
+                and not resolved.planning_instruction and not _requests_upper_plan_edit(message)
+                and not re.search(r"只写|沿用|照着|按现有|不要|不必|不用|先别|跳过|不改|不动|保留原|以后再", message)):
+            inferred = requested_preparation(resolved.requested_outcome + "。" + resolved.operation_instruction)
+            if inferred:
+                from .schemas import ClarificationOption
+                scope_label = ("先把基础都做好" if len(inferred) == 2 else
+                               "先补齐基础设定" if "settings" in inferred else "先完成三层规划")
+                question = ClarificationQuestion(header="写前范围", question="动笔前需要先把哪些资料做成正式成果？",
+                    why_it_matters="新建设定或发布规划会改变后续各章的依据，也会增加生成和审核用量。",
+                    after_answer="沿用原来的正文目标和验收方式，先完成你选的准备工作。",
+                    options=[ClarificationOption(label=scope_label, description="核对所需的前置成果，条件满足后再写章。"),
+                             ClarificationOption(label="沿用现有资料，不新增准备工作", description="直接按现有资料写章，不另做正式设定或规划。")])
+                proposal = resolved.model_copy(update={"clarification_questions": [question], "clarification_question": ""})
+                response = self._clarification_response(proposal, fallback="先确定准备范围，避免遗漏或多做。")
+                response["questions"][0]["id"] = "question-preparation"
+                return proposal, response
+        # 问题必须在第一项写入前出现，答后沿原范围接回。明确要问时不受低频偏好抑制。
+        if (preparation_for(resolved) and resolved.response_kind != "question_answer"
+                and re.search(r"先问我|先提问|先和我商量|先跟我商量|需要提问|记得提问|向我提问|以及提问|先问几个", message)
+                and not re.search(r"不(?:要|用|必)?先(?:问|提问)|不用问|别问|不需要提问|不要提问", message)):
+            if not resolved.clarification_questions and not resolved.clarification_question.strip():
+                resolved = resolved.model_copy(update={"clarification_questions": [ClarificationQuestion(
+                    header="写前取舍", question=f"《{project.db.get_brief().title}》开篇最想让读者期待什么？有哪些设定必须保留？",
+                    why_it_matters="这会影响人物动机、世界规则和第一次情节兑现。",
+                    after_answer="沿这次约定补齐资料和规划，保留原任务的停点与验收方式。",
+                )]})
+            return resolved, self._clarification_response(resolved, fallback="先确认会影响开篇的选择。")
 
         inquiry_frequency = self.engine.settings.inquiry_frequency
         if resolved.confidence == "low" and inquiry_frequency != "low":
@@ -5540,16 +5679,15 @@ class TerminalSession:
         ]
 
     @staticmethod
-    def _work_source(project: InkFlowProject) -> dict[str, Any]:
+    def _work_source(project: InkFlowProject, *, include_reviews: bool = False) -> dict[str, Any]:
+        """在同一批查询取章节身份；文件、设定和偏好仍在交接前后独立核验。"""
         from .story_settings import StorySettingsService
         from .preferences import preference_prompt
-        drafts = [project.db.get_chapter(number) for number in project.db.chapter_numbers_by_status("draft")]
+        identities = project.db.chapter_identities(include_reviews=include_reviews)
         return {"files": {name: content_hash((project.root / name).read_text(encoding="utf-8"))
                           if (project.root / name).is_file() else None
                           for name in ("BOOK.md", "STATE.md", "planning/active-v2.json")},
-                "chapters": [[row["chapter_no"], row["version"], row["content_hash"]]
-                             for row in project.db.accepted_chapters()],
-                "drafts": [[row["chapter_no"], row["version"], row["content_hash"]] for row in drafts if row],
+                **identities,
                 "settings": StorySettingsService(project).source_fingerprint(),
                 "preferences": content_hash(preference_prompt(project.db))}
 
@@ -6401,6 +6539,80 @@ class TerminalSession:
         return {"status": "completed", "quality_schedule": record, "stages": results,
             "summary": f"第 {stages[0].chapter_no}～{stages[-1].end_chapter_no} 章已按各段质量策略完成并验收。"}
 
+    @staticmethod
+    def _preparation_event(stage: str, status: str, summary: str) -> None:
+        """已有事件通道同步真实的准备状态，不把路由完成等同于产物完成。"""
+        if runtime := active_runtime.get():
+            runtime.publish({"type": "workflow.stage", "stage": "preparation." + stage,
+                             "status": status, "summary": summary})
+
+    async def _prepare_foundation_settings(self, project: InkFlowProject, intent: TerminalIntent) -> dict[str, Any] | None:
+        """沿用有来源的设定核对与保存入口。未落实的设定阻断下游，保留原目标供答后继续。"""
+        from .story_settings import StorySettingsService
+        service = StorySettingsService(project)
+        scope = active_task_settings.get()
+        key = "preparation_settings:" + scope.task_id
+        binding = {"snapshot": scope.snapshot_hash, "request": content_hash(intent.user_message)}
+        receipt = project.db.get_metadata(key, {})
+        if receipt:
+            if receipt.get("binding") != binding:
+                return {"gate": "原任务设定要求或配置已变化，请先核对原任务，未重新生成。"}
+            # 规划已经发布后的正文可以产生新的设定记录。只在交给规划前核对这份输入。
+            if (not project.db.get_metadata("continue_planning:" + scope.task_id, {})
+                    and (receipt.get("settings") != service.source_fingerprint()
+                         or receipt.get("book") != content_hash((project.root / "BOOK.md").read_text(encoding="utf-8")))):
+                return {"gate": "写前设定或书籍前提已变化，请先核对当前版本，未继续旧规划。"}
+            self._preparation_event("settings", "completed", "已核对原任务的设定回执，跳过已完成的整理。")
+            return None
+
+        self._preparation_event("settings", "started", "正在核对人物动机、初始处境和世界规则，空模板不算完成。")
+        # 只处理明确授权的基础类别，跟随作者改过的合集名，不创建、开启或覆盖其他合集。
+        targets = {item["template_id"]: item["name"] for item in service.list_collections()
+                   if item.get("collection_id") in {"setting-base-character", "setting-base-world"}}
+        requested = intent.user_message
+        kinds = ["character", "world"]
+        if "基础" not in requested and "开书准备" not in requested:
+            character = bool(re.search(r"人物设定|角色档案", requested))
+            world = bool(re.search(r"世界设定|世界观", requested))
+            if character != world:
+                kinds = ["character" if character else "world"]
+        if any(kind not in targets for kind in kinds):
+            return {"gate": "所需基础设定合集缺失或已停用，请确认设定入口。未新建同名合集或写正文。"}
+        result = await self.engine.manage_story_settings(
+            project.root, change={"operation": "audit", "apply_corrections": True,
+                "apply_rule_corrections": False, "populate_records": True, "new_record_limit": len(kinds),
+                "collection_names": [targets[kind] for kind in kinds]},
+            instruction=("先落实所选基础设定。只将有书籍原句或正史证据的部分写成具体记录。"
+                "人物也可引用BOOK.md明确给出的主角身份和初始处境，归为书籍约定，禁止把可调整的剧情设想当硬约束。"
+                "缺少会改变主线的关键依据时给出明确问题、选项、影响和答后安排。"
+                "未经确认的创意留给后续规划，不写进用户硬规则。\n" + requested + "\n" + intent.operation_instruction),
+            user_message=requested, coordinator_proposal=True,
+            allow_evidence_repair=not bool(set(intent.forbidden_actions) & {"extra_calls", "extra_model_calls"}))
+        if result.get("status") == "reviewed" and not result.get("pending_settings"):
+            async with project_write_lock(project.root):
+                project.db.set_metadata(key, {"binding": binding, "trace_id": result.get("trace_id"),
+                    "settings": service.source_fingerprint(),
+                    "book": content_hash((project.root / "BOOK.md").read_text(encoding="utf-8"))})
+            self._preparation_event("settings", "completed", result["summary"])
+            return None
+
+        # 复用原待答和任务快照。已有核对成果继续保留，不能以一条通过记录抵消另一条缺口。
+        questions = [ClarificationQuestion.model_validate(item) for item in result.get("questions", [])]
+        if not questions:
+            questions = [ClarificationQuestion(question=item[:500], header="设定取舍",
+                why_it_matters="这个选择会影响后续情节的依据。",
+                after_answer="核对补充后接回原任务，保留已保存的设定。")
+                for item in result.get("needs_choice", []) if item.strip()]
+        state = "waiting_user" if questions else "waiting_condition"
+        note = result.get("summary") or "基础设定仍有未核对的内容。"
+        self._preparation_event("settings", state, note)
+        response = {"result": result, "status": state, "reply": note + "\n后续步骤已暂停，未开始写章。",
+                    "next_action": "先处理设定缺口，再从原任务继续。"}
+        if questions:
+            response.update(needs_clarification=True, questions=self._question_cards(
+                intent.model_copy(update={"clarification_questions": questions[:3]})))
+        return response
+
     async def _dispatch(
         self, root: Path, intent: TerminalIntent,
         ticket: TaskTicket | None = None, dispatch_plan: DispatchPlan | None = None,
@@ -6493,6 +6705,110 @@ class TerminalSession:
                     "例如“行，就照刚才说的做”；不需要固定口令。"
                 )
             }
+        if intent.action == "continue_run":
+            if intent.target_characters is None and intent.end_chapter_no is None:
+                return {"gate": "连续长跑必须明确终点，例如“到 10 万汉字”或“连续完成到第 10 章”。"}
+            if intent.target_characters is not None and intent.end_chapter_no is not None:
+                return {"gate": "一次长跑只能使用一种终点：字符数或结束章节号。请明确保留其中一个。"}
+            next_chapter = project.db.latest_accepted_chapter_no() + 1
+            if intent.chapter_no is not None and next_chapter < intent.chapter_no:
+                # 循环总从下一正史章开始；作者点名更后范围不授权补写中间缺口。
+                return {"gate": f"正史下一章是第{next_chapter}章，本次指定从第{intent.chapter_no}章开始；"
+                    "请先处理前置章节，或明确是否把它们纳入本次任务。尚未续写。"}
+        # 前置成果跟随本次真实授权，先于工具图、单章、整批和逐章循环执行。
+        # 只在原始执行入口生效，模型给出的工具名或摘要无权跳过、扩张依赖。
+        if ticket.preparation != preparation_for(intent):
+            return {"gate": "写前安排与本次授权不一致，请核对原任务。"}
+        planning = None
+        formal = "planning" in ticket.preparation
+        if ticket.preparation:
+            if forbidden.intersection({"review", "extra_calls", "extra_model_calls"}) or (
+                    formal and forbidden.intersection({"plan", "planning", "redesign_story"})) or (
+                    "settings" in ticket.preparation and forbidden.intersection({"story_settings_manage", "settings", "setting_edit"})):
+                return {"gate": "本次限制与写前准备所需的操作冲突，请明确保留哪些步骤。没有生成正文。"}
+        if formal and intent.action != "continue_run":
+            next_chapter = project.db.latest_accepted_chapter_no() + 1
+        if intent.action == "continue_run" or formal:
+            plan_end = intent.end_chapter_no or (intent.chapter_no if intent.action != "continue_run" else None)
+            planning_instruction = intent.planning_instruction or (intent.operation_instruction
+                if _requests_upper_plan_edit(intent.user_message) else "")
+            if formal:
+                # 章节数是写作终点，不能让它变成全书总规模。按原话绑定，确认采用时仍沿用原候选。
+                prior = project.db.get_metadata("continue_planning:" + task_scope.task_id, {})
+                planning_instruction = _planning_input_for_resume(intent.user_message, intent.operation_instruction, prior)
+                # 旧续接摘要可能声称尚未发布的规划已完成、已丢弃的草稿仍存在。
+                # 按作者原话与后续补充执行，进度以设定回执、正式规划和实际章节版本为准。
+                if intent.action == "continue_run" and not review_resume:
+                    # 续接时新增的文风等要求仍要交给写作和审查，不能丢失或重复计入规划依据。
+                    additions = re.search(r"\n(?:本次继续时新增要求|作者对当前问题的补充)：", intent.operation_instruction)
+                    writing_instruction = intent.user_message + (intent.operation_instruction[additions.start():] if additions else "")
+                    intent = intent.model_copy(update={"operation_instruction": writing_instruction})
+                # 模型可能把正文数量回填为全书规模，只有作者明确改全书时才允许替换建项数字。
+                if not re.search(r"全书|整本|总共|共计|预计|分成|计划分|共\s*\d+\s*卷|完结", intent.user_message):
+                    intent = intent.model_copy(update={"planning_total_chapters": None, "planning_volume_count": None})
+                if plan_end is None and intent.target_characters:
+                    plan_end = next_chapter - 1 + self.engine.settings.planning_window_chapters
+                if intent.target_characters and prior:
+                    plan_end = prior.get("binding", {}).get("end")
+                if not prior:
+                    if plan_end is None or plan_end < next_chapter or (intent.chapter_no or next_chapter) > next_chapter:
+                        return {"gate": "写前规划的范围与当前可写章节不衔接，请先确认起止章节，未开始写章。"}
+                    if plan_end > next_chapter + 49:
+                        return {"gate": "近期规划最多覆盖50章，请先确定首个规划窗口，原正文目标仍保留。"}
+        # 先检查范围和权限，原预算仍由各模型入口逐次核对。
+        if "settings" in ticket.preparation:
+            blocked = await self._prepare_foundation_settings(project, intent)
+            if blocked is not None:
+                return blocked
+        if intent.action == "continue_run" or formal:
+            layers = _requested_upper_layers(planning_instruction)
+            if planning_instruction:
+                if plan_end is None:
+                    return {"gate": "同步规划后续写需要明确结束章；尚未修改规划或正文。"}
+                stage_key = "continue_planning:" + task_scope.task_id
+                binding = {"snapshot_hash": task_scope.snapshot_hash,
+                    "instruction_hash": content_hash(planning_instruction), "end": plan_end}
+                saved = project.db.get_metadata(stage_key, {})
+                active_path = project.root / "planning/active-v2.json"
+                if saved:
+                    if (review_resume and not _requests_upper_plan_edit(intent.user_message)
+                            and saved.get("binding", {}).get("snapshot_hash") == task_scope.snapshot_hash
+                            and saved.get("binding", {}).get("end") == plan_end):
+                        # 已核验的正文补核只沿已发布规划继续；旧版误附的回答包装不是新的规划授权。
+                        binding = saved["binding"]
+                    # 收过一章再续接也只复用同任务正式发布回执，不能重新规划或覆盖后来的正式版。
+                    if (saved.get("binding") != binding or not active_path.is_file()
+                            or saved.get("manifest_hash") != content_hash(active_path.read_text(encoding="utf-8"))):
+                        return {"gate": "原任务的规划要求或正式版已变化；保留已完成章节，请先核对受影响规划。"}
+                    if not load_active_planning(project):
+                        return {"gate": "原规划回执缺少对应的生效文件，未开始写章。"}
+                    planning = saved["result"]
+                else:
+                    approved = project.db.get_metadata("pending_planning_publication", {}) if intent.checkpoint_id else {}
+                    bound_candidate = bool(intent.checkpoint_id and isinstance(approved, dict)
+                                           and approved.get("run_id") == intent.checkpoint_id)
+                    # 采用时沿候选的精确要求；发布后断开则由原发布审计恢复，再进入正文阶段。
+                    instruction = (approved["instruction"] if bound_candidate else planning_instruction)
+                    self._preparation_event("planning", "started", "正在核对正式规划及其审核、发布条件。")
+                    planning = await self.engine.redesign_story(
+                        root, anchor=next_chapter - 1, end=plan_end,
+                        instruction=("恢复未完成的规划。\n" if resume_planning and not bound_candidate else "") + instruction,
+                        focus="future-detail" if not formal and (layers == {"细纲"} or outline_promise_update_requested(planning_instruction)) else "",
+                        approved_run_id=intent.checkpoint_id or "",
+                        total_chapters=intent.planning_total_chapters, volume_count=intent.planning_volume_count,
+                    )
+                    if planning.get("status") not in {"planned", "unchanged"}:
+                        self._preparation_event("planning", "waiting_user" if planning.get("decision") == "awaiting_confirmation"
+                                                else "waiting_condition", "正式规划尚未生效，正文未开始。")
+                        return {"result": planning}
+                    async with project_write_lock(root):
+                        active = load_active_planning(project)
+                        if (not active or active[0].get("revision_no", 1) != planning.get("revision_no")
+                                or planning["status"] == "planned" and active[0].get("trace_id") != planning.get("trace_id")):
+                            return {"gate": "规划发布后正式版已变化，尚未开始续写，请先核对当前版本。"}
+                        project.db.set_metadata(stage_key, {"binding": binding, "result": planning,
+                            "manifest_hash": content_hash(active_path.read_text(encoding="utf-8"))})
+                self._preparation_event("planning", "completed", "已核对正式规划与发布回执，进入原定正文范围。")
         if dispatch_plan.selection_source == "agent":
             return await self._run_selected_tools(root, intent, ticket, dispatch_plan, review_resume=review_resume)
         if intent.action == "exit":
@@ -6888,7 +7204,8 @@ class TerminalSession:
                                          "仅提取与本次目标相关的创作方向，不把旧未来当事实】\n"
                                          + historical["content"])
             return {"result": await self.engine.redesign_story(
-                root, anchor=intent.chapter_no, end=intent.end_chapter_no,
+                root, anchor=0 if intent.chapter_no == 1 and not project.db.latest_accepted_chapter_no() else intent.chapter_no,
+                end=intent.end_chapter_no,
                 instruction=planning_instruction,
                 focus="chapter-window" if _focused_recent_plan_request(intent.operation_instruction or intent.user_message) else "",
                 total_chapters=intent.planning_total_chapters, volume_count=intent.planning_volume_count,
@@ -7013,60 +7330,6 @@ class TerminalSession:
                 return {"gate": "接收批次必须提供批次编号，例如“接收批次 batch-……”。"}
             return {"result": await self.engine.accept_batch(root, intent.batch_id, end_chapter_no=intent.end_chapter_no)}
         if intent.action == "continue_run":
-            if intent.target_characters is None and intent.end_chapter_no is None:
-                return {"gate": "连续长跑必须明确终点，例如“到 10 万汉字”或“连续完成到第 10 章”。"}
-            if intent.target_characters is not None and intent.end_chapter_no is not None:
-                return {"gate": "一次长跑只能使用一种终点：字符数或结束章节号。请明确保留其中一个。"}
-            next_chapter = project.db.latest_accepted_chapter_no() + 1
-            if intent.chapter_no is not None and next_chapter < intent.chapter_no:
-                # 循环总从下一正史章开始；作者点名更后范围不授权补写中间缺口。
-                return {"gate": f"正史下一章是第{next_chapter}章，本次指定从第{intent.chapter_no}章开始；"
-                    "请先处理前置章节，或明确是否把它们纳入本次任务。尚未续写。"}
-            planning = None
-            planning_instruction = intent.planning_instruction or (intent.operation_instruction
-                if _requests_upper_plan_edit(intent.user_message) else "")
-            layers = _requested_upper_layers(planning_instruction)
-            if planning_instruction:
-                if intent.end_chapter_no is None:
-                    return {"gate": "同步规划后续写需要明确结束章；尚未修改规划或正文。"}
-                stage_key = "continue_planning:" + task_scope.task_id
-                binding = {"snapshot_hash": task_scope.snapshot_hash,
-                    "instruction_hash": content_hash(planning_instruction), "end": intent.end_chapter_no}
-                saved = project.db.get_metadata(stage_key, {})
-                active_path = project.root / "planning/active-v2.json"
-                if saved:
-                    if (review_resume and not _requests_upper_plan_edit(intent.user_message)
-                            and saved.get("binding", {}).get("snapshot_hash") == task_scope.snapshot_hash
-                            and saved.get("binding", {}).get("end") == intent.end_chapter_no):
-                        # 已核验的正文补核只沿已发布规划继续；旧版误附的回答包装不是新的规划授权。
-                        binding = saved["binding"]
-                    # 收过一章再续接也只复用同任务正式发布回执，不能重新规划或覆盖后来的正式版。
-                    if (saved.get("binding") != binding or not active_path.is_file()
-                            or saved.get("manifest_hash") != content_hash(active_path.read_text(encoding="utf-8"))):
-                        return {"gate": "原任务的规划要求或正式版已变化；保留已完成章节，请先核对受影响规划。"}
-                    planning = saved["result"]
-                else:
-                    approved = project.db.get_metadata("pending_planning_publication", {}) if intent.checkpoint_id else {}
-                    bound_candidate = bool(intent.checkpoint_id and isinstance(approved, dict)
-                                           and approved.get("run_id") == intent.checkpoint_id)
-                    # 采用时沿候选的精确要求；发布后断开则由原发布审计恢复，再进入正文阶段。
-                    instruction = (approved["instruction"] if bound_candidate else planning_instruction)
-                    planning = await self.engine.redesign_story(
-                        root, anchor=next_chapter - 1, end=intent.end_chapter_no,
-                        instruction=("恢复未完成的规划。\n" if resume_planning and not bound_candidate else "") + instruction,
-                        focus="future-detail" if layers == {"细纲"} or outline_promise_update_requested(planning_instruction) else "",
-                        approved_run_id=intent.checkpoint_id or "",
-                        total_chapters=intent.planning_total_chapters, volume_count=intent.planning_volume_count,
-                    )
-                    if planning.get("status") not in {"planned", "unchanged"}:
-                        return {"result": planning}
-                    async with project_write_lock(root):
-                        active = load_active_planning(project)
-                        if (not active or active[0].get("revision_no", 1) != planning.get("revision_no")
-                                or planning["status"] == "planned" and active[0].get("trace_id") != planning.get("trace_id")):
-                            return {"gate": "规划发布后正式版已变化，尚未开始续写，请先核对当前版本。"}
-                        project.db.set_metadata(stage_key, {"binding": binding, "result": planning,
-                            "manifest_hash": content_hash(active_path.read_text(encoding="utf-8"))})
             return {
                 **({"planning": planning} if planning is not None else {}),
                 "result": await self.engine.continue_until(
@@ -7252,11 +7515,7 @@ class TerminalSession:
 
         def current_sources() -> dict[str, Any]:
             """恢复绑定资料及同版报告；用户改稿或另一次审查不能被旧步骤完成标记覆盖。"""
-            reviews = []
-            for number in range(lower, upper + 1):
-                review = project.db.latest_review_record(number)
-                if review:
-                    reviews.append([number, review["id"], review["chapter_version"], review["report"].source_hash])
+            reviews = project.db.latest_review_sources(lower, upper)
             return {**self._work_source(project), "reviews": reviews}
 
         record = project.db.get_metadata(key, {})
@@ -7370,14 +7629,15 @@ class TerminalSession:
         def bind_step(step):
             """将已授权工具绑定到现有服务；工具名不能变成任意 Python 或 shell。"""
             async def execute() -> str | None:
+                """按本步所需条件读报告，读状态等工具不预先重编整份审查资料。"""
                 nonlocal record
                 Coordinator.validate(dispatch, ticket)
                 number = step.chapter_no or lower
                 chapter = project.db.get_chapter(number)
-                review = project.db.latest_review_record(number)
-                current_review = bool(chapter and review and review["chapter_version"] == chapter["version"]
-                    and review["report"].source_hash == chapter["content_hash"])
-                passed = self._reuse_current_pass_review(project, number) if chapter else None
+                review = project.db.latest_review_record(number) if step.when == "revision_needed" else None
+                current_review = same_review_version(chapter, review)
+                needs_pass = step.when in {"review_needed", "ready_to_accept"} or step.operation == "chapter.review_mode"
+                passed = self._reuse_current_pass_review(project, number) if chapter and needs_pass else None
                 conditions = {"always": True, "draft_missing": chapter is None,
                     # 作者明确先改后审时，改稿依据是作者指令，不必把旧unknown报告判成patch。
                     # 旧布局仍保留仅草稿分支；先审后改、非当前授权不借此放行，后续审查/提交照常核验。
@@ -7397,9 +7657,11 @@ class TerminalSession:
                 instruction = "\n\n".join(value for value in (intent.operation_instruction, step.instruction) if value)
                 async with project_write_lock(root):
                     fresh = project.db.get_metadata(key, {})
-                    if fresh.get("started") or (fresh and fresh.get("sources") != current_sources()):
+                    # 检查与登记必须绑定同一份来源，工具执行后另读新版本。
+                    sources = current_sources()
+                    if fresh.get("started") or (fresh and fresh.get("sources") != sources):
                         raise ValidationGateError("工具断点被另一操作占用或其来源已变化，未重复执行。")
-                    record = {**fresh, "snapshot_hash": scope.snapshot_hash, "sources": current_sources(),
+                    record = {**fresh, "snapshot_hash": scope.snapshot_hash, "sources": sources,
                               "completed": sorted(done), "started": step.step_id, "decision_round": decision_round,
                               "failed_tools": failed_tools}
                     project.db.set_metadata(key, record)
@@ -7524,9 +7786,7 @@ class TerminalSession:
             acceptance = project.db.get_metadata(f"workflow_accept:{scope.task_id}:{number}", {})
             accepted_path = project.resolve_user_path(chapter["path"]) if chapter else None
             # 正式提交后草稿审查复用接口必然返回空；按本任务真实提交回执核验收尾，不能重审正史。
-            accepted_current = bool(chapter and chapter["status"] == "accepted" and isinstance(acceptance, dict)
-                and acceptance.get("version") == chapter["version"]
-                and acceptance.get("content_hash") == chapter["content_hash"]
+            accepted_current = bool(same_acceptance_version(chapter, acceptance)
                 and accepted_path.is_file() and content_hash(accepted_path.read_text(encoding="utf-8")) == chapter["content_hash"])
             if not chapter:
                 remaining.append(f"第{number}章尚未保存")
@@ -7723,8 +7983,7 @@ class TerminalSession:
                 return "write_chapter"
             if intent.action.startswith("revise_"):
                 record, chapter = project.db.latest_review_record(chapter_no), project.db.get_chapter(chapter_no)
-                current = bool(record and chapter and record["chapter_version"] == chapter["version"]
-                               and record["report"].source_hash == chapter["content_hash"])
+                current = same_review_version(chapter, record)
                 if (current or project.db.pending_plan_revision(chapter_no)) and not intent.review_before_revision:
                     reused = self._reuse_workflow_writer(project, chapter_no, "revise", instruction)
                     if reused:
@@ -7836,15 +8095,28 @@ class TerminalSession:
             return []
         try:
             project.reconcile_pending_work(current_pass=lambda number: self.engine.current_pass_review(project, number))
-            basis = self._suggestion_basis(project)
-            work = conversation_pending_work(project.pending_work())
+            pending = project.pending_work()
+            basis = self._suggestion_basis(project, pending=pending)
+            work = conversation_pending_work(pending)
+            # 明确的只读导览及仅剩本地收尾的回执无需再请求模型。不能自动点击或重放任务。
+            local = self._local_navigation(intent, response)
+            if local:
+                async with project_write_lock(project.root):
+                    if basis != self._suggestion_basis(project):
+                        return []
+                    project.db.set_metadata(conversation_key("next_step_suggestions"),
+                        {"basis": basis, "suggestions": local, "run_id": trace.run_id})
+                trace.record("coordinator.next_steps", "completed", "已从实际状态提供只读入口，没有追加模型请求")
+                return local
+            review_index = {number: (version, verdict) for number, _, version, verdict in basis["reviews"]}
             optional_work = [item for item in work if item.get("can_reject") and not item.get("can_process")
                 and item["kind"] in {"memory_summary", "optimization", "coordinator_recovery", "development_repair", "recovery_decision"}]
             steps = []
             for item in response.get("steps", [])[-6:]:
                 result = item.get("result") or {}
-                steps.append({"step": item.get("step"), "status": workflow_result_status(item),
-                    "reason": workflow_failure_reason(item)[:300],
+                step_status, step_reason = workflow_outcome(item)
+                steps.append({"step": item.get("step"), "status": step_status,
+                    "reason": step_reason[:300],
                     "result": {key: result.get(key) for key in ("chapter_no", "verdict", "status", "accepted", "reused", "summary", "finding_count", "post_commit_status") if key in result}})
             context = {"当前目标": intent.requested_outcome or intent.user_message,
                 "已完成与失败": {"status": workflow_result_status(response), "summary": str(response.get("reply") or response.get("summary") or workflow_failure_reason(response))[:1800],
@@ -7853,12 +8125,12 @@ class TerminalSession:
                 "可查看的规划页面": [target for target, name in (("outline", "OUTLINE.md"),
                     ("story_detail", "STORY_DETAIL.md"), ("recent_plan", "RECENT_PLAN.md"))
                     if (project.root / name).is_file()],
-                "最近已接受章节": project.db.chapter_numbers_by_status("accepted")[-10:],
-                "尚未接受的草稿": project.db.chapter_numbers_by_status("draft"),
-                "现有草稿与审查版本": [{"章": number, "当前稿版本": project.db.get_chapter(number)["version"],
-                    "最近审查稿版本": next((row[2] for row in basis["reviews"] if row[0] == number), None),
-                    "最近审查结论": next((row[3] for row in basis["reviews"] if row[0] == number), "未审")}
-                    for number in project.db.chapter_numbers_by_status("draft")],
+                "最近已接受章节": [row[0] for row in basis["chapters"][-10:]],
+                "尚未接受的草稿": [row[0] for row in basis["drafts"]],
+                "现有草稿与审查版本": [{"章": number, "当前稿版本": version,
+                    "最近审查稿版本": review_index.get(number, (None, "未审"))[0],
+                    "最近审查结论": review_index.get(number, (None, "未审"))[1]}
+                    for number, version, _ in basis["drafts"]],
                 "待办": [{key: item.get(key) for key in ("kind", "chapter_no", "status", "reason", "handling", "can_process", "can_reject", "next_action")}
                          for item in work if item not in optional_work][:8],
                 "可选历史建议（不阻断写作，不是未验收章节）": [{key: item.get(key) for key in ("kind", "reason", "can_reject")}
@@ -7895,17 +8167,32 @@ class TerminalSession:
             return []
 
     @staticmethod
-    def _suggestion_basis(project):
-        """用当前产物、待办和引导协议版本判定推荐是否仍适用，不修改任务身份。"""
-        reviews = []
-        for number in project.db.chapter_numbers_by_status("draft"):
-            review = project.db.latest_review_record(number)
-            if review:
-                reviews.append([number, review["id"], review["chapter_version"], review["report"].verdict])
-        # 旧推荐没有页面身份；只让推荐缓存失效，不改变原任务快照或恢复来源。
-        return {"guidance_version": 1, **TerminalSession._work_source(project), "reviews": reviews,
+    def _local_navigation(intent: TerminalIntent, response: dict) -> list[dict]:
+        """只对确定的查看操作给出导航。待答、创意建议和异常判断仍走原有路径。"""
+        if response.get("questions") or response.get("needs_clarification"):
+            return []
+        tails = _accepted_local_tails(response)
+        if tails and type(tails[0].get("chapter_no")) is int:
+            number = tails[0]["chapter_no"]
+            choices = [
+                {"label": "查看收尾待办", "prompt": f"查看第{number}章尚未完成的收尾事项",
+                 "reason": "正文已入正史，先查看还需处理的附件或检查点。", "navigation": {"target": "pending_work", "chapter_no": number}},
+                {"label": "查看项目进度", "prompt": "当前进度", "reason": "核对已完成的章节，不重复接受正文。"}]
+        elif intent.action in {"status", "help"} and workflow_result_status(response) == "completed":
+            choices = [
+                {"label": "查看待办", "prompt": "查看当前待办", "navigation": {"target": "pending_work"}},
+                {"label": "查看伏笔", "prompt": "查看本书伏笔", "navigation": {"target": "threads"}}]
+        else:
+            return []
+        from .schemas import SuggestedPrompts
+        return SuggestedPrompts(suggestions=choices).model_dump(mode="json")["suggestions"]
+
+    @staticmethod
+    def _suggestion_basis(project, *, pending=None):
+        """一次读取草稿、正式章节和最近报告身份。发送之后仍须重新读取并比对。"""
+        return {"guidance_version": 1, **TerminalSession._work_source(project, include_reviews=True),
                 "pending": sorted([item["id"], item["status"], item.get("processing_attempts", 0), item.get("can_process")]
-                                  for item in project.pending_work())}
+                                  for item in (pending if pending is not None else project.pending_work()))}
 
     def _reuse_current_pass_review(self, project: InkFlowProject, chapter_no: int) -> dict[str, Any] | None:
         """Return a safe handoff when the current draft already has a pass report."""
@@ -7962,7 +8249,7 @@ class TerminalSession:
                 {
                     "step": "memory.accept",
                     "skipped": True,
-                    "reason": "Reviewer verdict 不是 pass；没有使用 force。",
+                    "reason": "本章审查尚未通过，已保留当前草稿。",
                 }
             )
             return {"steps": steps, "status": "needs_input", "chapter_no": chapter_no,

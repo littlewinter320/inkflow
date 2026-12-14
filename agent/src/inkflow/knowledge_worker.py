@@ -390,6 +390,34 @@ async def answer_knowledge(project, provider, question: str, *, original_message
         "citations": [citation.model_dump(mode="json") for citation in answer.citations]}
 
 
+def _knowledge_progress_summary(snapshot: dict, progress: dict, conflicts: int) -> str:
+    """分别报告阅读覆盖、明确故障、待核关联与未解问题，不把未来伏笔报成整理失败。"""
+    parts = [f"已阅读并保存 {progress['completed']} / {progress['total']} 段，整理出 {len(snapshot['nodes'])} 个知识对象。"]
+    if conflicts:
+        parts.append(f"有 {conflicts} 项冲突需要你决定。")
+    if progress["failed"]:
+        parts.append(f"有 {progress['failed']} 段读取失败。")
+    sources = set(snapshot["source_problems"])
+    if sources:
+        parts.append(f"有 {len(sources)} 项来源不可用或版本待核。")
+    issues = set(snapshot["problems"]) - sources
+    links = sum(issue.endswith("的旧对象身份已变化，需要核对关联。") for issue in issues)
+    if links:
+        parts.append(f"有 {links} 项旧对象关联无法唯一确认，需核对名称、类型和来源。")
+    if len(issues) > links:
+        parts.append(f"另有 {len(issues) - links} 项索引或阅读记录待核。")
+    unresolved = [gap for gap in snapshot["gaps"] if gap.get("state") == "unverified" and not gap.get("answered")]
+    citations = sum(gap.get("category") == "citation" for gap in unresolved)
+    if citations:
+        parts.append(f"有 {citations} 项引文仍缺少充分依据。")
+    if len(parts) > 1:
+        parts.append("可在知识库查看对应来源。")
+    questions = sum(gap.get("category") == "open_question" for gap in unresolved)
+    if questions:
+        parts.append(f"另保留 {questions} 个开放问题，不影响阅读进度。")
+    return "".join(parts)
+
+
 async def maintain_knowledge(project, provider, emit, *, gaps_only: bool = False):
     """按已领取的来源顺序推进，完成单元立即保存，失败不重放已经完成的阅读。"""
     service = KnowledgeService(project)
@@ -538,9 +566,7 @@ async def maintain_knowledge(project, provider, emit, *, gaps_only: bool = False
                 snapshot = await asyncio.to_thread(service.snapshot)
         conflicts = sum(section["state"] == "conflict" for node in snapshot["nodes"] for section in node["sections"])
         status = "waiting_user" if conflicts else "waiting_condition" if not read_complete or snapshot["source_problems"] else "completed"
-        summary = (f"已阅读并保存 {progress['completed']} / {progress['total']} 段，整理出 {len(snapshot['nodes'])} 个知识对象。"
-                   + (f"有 {conflicts} 项冲突需要你决定。" if conflicts else "")
-                   + ("仍有资料或整理缺口，请在知识库查看原因。" if snapshot["problems"] or progress["failed"] else ""))
+        summary = _knowledge_progress_summary(snapshot, progress, conflicts)
         project.db.set_metadata("knowledge.control", {**project.db.get_metadata("knowledge.control", {}),
             "status": status, "summary": summary, "read_complete": read_complete, "updated_at": utc_now()})
         return {"status": status, "summary": summary, "progress": progress, "conflicts": conflicts}

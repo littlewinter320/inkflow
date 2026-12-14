@@ -150,6 +150,64 @@ CHAPTER_TOOL_GOALS = frozenset({"write_draft", "write_review", "write_review_acc
     "batch_draft_accept", "batch_repair", "batch_accept", "continue_run"})
 
 
+WRITING_GOALS = frozenset({"write_draft", "write_review", "write_review_accept",
+                            "batch_draft", "batch_draft_accept", "continue_run"})
+
+
+def requested_preparation(text: str) -> list[str]:
+    """从作者的执行句识别前置交付。沿用旧资料、局部修改和普通写章不扩为全套建书。"""
+    # 被引用的示例、对话和书稿片段不能给当前任务额外授权。
+    request = re.sub(r"\s+", "", re.sub(r"“[^”]*”|「[^」]*」|‘[^’]*’|【[^】]*】|[\x60][^\x60]*[\x60]", "", text))
+    if (not request or re.search(r"先聊|只讨论|讨论一下|不要执行|能不能|是否可以|举例|假如|比如说", request)
+            or re.search(r"(?:写完|写好|写过|正文结束).{0,10}(?:后|再).{0,10}(?:基础|设定|规划|大纲)", request)):
+        return []
+    # 后续愿望与本次指令隔离，尤其不能拿“以后再做”作为本轮修改许可。
+    request = re.split(r"(?:以后|之后有空|下次|改天)再|先别动后面", request, maxsplit=1)[0]
+    verb = r"(?:准备|做|弄|搞|搭|打|补|写好|写全|写出来|整理|安排|规划好|完善|建好|制定|生成|设计|完成|落实|列出)"
+    broad = bool(re.search(
+        r"(?:开书准备|开书基础|写前准备|写前工作|前置工作|前期准备|前期工作|准备工作|基础工作|基础部分|基础(?!设定|上|为|知识|能力|功法|属性|训练))"
+        r"(?:的|都|先|给我|全|全部|统统|通通|一并|一起|相关|这些|那些|给|我|工作|内容|东西|部分){0,8}"
+        r"(?:做好|弄好|搞定|补齐|补全|写好|完善|安排好|准备好|搭好|打牢|打好|做完|完成|做扎实|做到位|做齐|做全|备齐)|"
+        r"(?:打好|打牢|搭好|补齐|做好|完成|搞定|安排好|准备好)(?:全部|所有|整套|这本书的|开书的?|写前的?)?(?:基础(?:工作|部分)?(?!设定|属性|能力)|开书准备|写前准备|前期准备)|"
+        r"(?:开书|写前|动笔前|正式写之前).{0,8}(?:该做的|所有准备|准备工作).{0,8}(?:做|搞定|安排|完成)", request))
+    preserve = r"(?:沿用|照着|参考|根据|按(?:照)?(?:已有|原有|现有|当前|生效|原来|之前|原)?|保留|不要|先别|不用|不必|无需|跳过|不动|不改|不做|不需要|别改|别动|禁止)"
+
+    def excluded(noun: str) -> bool:
+        """保留或排除某个层次时不把它当成新增要求。"""
+        return bool(re.search(preserve + r"[^，。；,]{0,8}" + noun + "|" + noun +
+            r"(?:先|暂时|都)?(?:不改|不动|不写|不用|不要|不做|以后再|下次再|保持|照旧|沿用)", request))
+
+    if excluded(r"(?:基础工作|开书准备|写前准备|前置工作|准备工作|前期工作|前期准备|基础(?!设定))"):
+        return []
+    settings = r"(?:基础设定|人物设定|世界设定|设定|世界观|角色档案)"
+    layers = r"(?:大纲|细纲|规划|章纲)"
+    # 要求先完成的成果可以分散在多个分句，动作也可以在列举后面。
+    # “写好正文，遵守设定”只有正文目标；有准备动作且其对象是资料时才增加依赖。
+    compose = bool(re.search(verb + r"[^。！？，,；]{0,8}(?:设定|世界观|角色档案|规划|大纲|细纲)|"
+                             r"(?:设定|世界观|角色档案|规划|大纲|细纲).{0,26}(?:补齐|准备好|做好|写好|整理好|完善|安排好|写全|搞定|做完|制定好)", request))
+    has_settings = bool(re.search(settings, request))
+    has_plan = bool(re.search(r"(?:全书|后续|未来|开篇|整书|整体|长期|三层|完整|前期|近期|章节|故事|正式)(?:的)?(?:规划|计划|安排)|大纲.{0,16}细纲|细纲.{0,16}大纲", request))
+    if not broad and not (compose and (has_settings or has_plan)):
+        return []
+    needs_settings = (broad or has_settings) and not excluded(settings)
+    # 仅点名近期一层时不能据此替换全书方向。跨层需求或全套委托才建立完整依赖。
+    holistic = bool(re.search(r"全书|整书|完整|三层|长期|未来|后续|整体|大纲.{0,16}细纲|细纲.{0,16}大纲", request))
+    needs_plan = (broad or has_plan and holistic) and not excluded(layers)
+    if re.search(r"(?:只|仅)(?:需要|先)?(?:做|写|补|改|整理)?(?:人物|世界|设定|基础设定)", request):
+        return ["settings"] if needs_settings else []
+    if re.search(r"(?:只|仅)(?:需要|先)?(?:做|写|补|改|整理)?(?:大纲|细纲|近期规划)", request):
+        return []
+    return (["settings"] if needs_settings else []) + (["planning"] if needs_plan else [])
+
+
+def preparation_for(intent: TerminalIntent) -> list[str]:
+    """限定可串联的工作流。独立三层规划已有完整图，只额外准备明确要求的设定。"""
+    if intent.action not in WRITING_GOALS | {"redesign_story"} or intent.authorization != "approved":
+        return []
+    parts = requested_preparation(intent.user_message)
+    return parts if intent.action in WRITING_GOALS else [part for part in parts if part == "settings"]
+
+
 def authorized_chapter_tools(intent: TerminalIntent) -> list[str]:
     """从原用户目标与禁止项确定工具权限，不把模型选择本身当作授权。"""
     allowed = {"status.read", "chapter.read", "source.search", "plan.preview"}
@@ -352,6 +410,7 @@ class Coordinator:
         if skill_steps is not None:
             intent = intent.model_copy(update={"tool_steps": skill_steps})
         template = _mode_template(intent.action, collaboration_mode)
+        preparation = preparation_for(intent)
         steps: list[DispatchStep] = []
         for index, (role, operation, dependency, output) in enumerate(template, 1):
             gate = ""
@@ -370,7 +429,8 @@ class Coordinator:
             elif operation == "chapter.accept":
                 gate = "仅当前版本满足本次模式的全部必需审查、记忆候选及用户接受授权后提交；force=false"
             elif operation in {"chapter.write", "batch.draft_loop", "chapter.gated_loop"}:
-                gate = "沿有效前文及作者要求写作；缺少小纲时在当前任务内准备临时目标，正式规划独立保存"
+                gate = ("先核对已授权的写前成果，所需规划正式发布后再按原章节范围写作。" if preparation
+                        else "沿有效前文及作者要求写作，缺少小纲时在当前任务内准备临时目标。")
             steps.append(
                 DispatchStep(
                     step_id=f"step-{index}",
@@ -403,6 +463,7 @@ class Coordinator:
         if intent.action in _REVIEW_ACTIONS:
             role_count = len(set(check_owners_for_mode(collaboration_mode).values()))
             estimated_calls = min(100, max(estimated_calls, role_count * 6 * chapter_count))
+        dependencies = {"settings": "人物与世界设定及核对结果", "planning": "全书大纲、当前卷细纲、近期章节规划及发布回执"}
         ticket = TaskTicket(
             collaboration_mode=collaboration_mode,
             task_snapshot_hash=task_snapshot_hash,
@@ -436,7 +497,8 @@ class Coordinator:
             ],
             authorized_operations=authorized_chapter_tools(intent),
             input_sources=self._input_sources(intent),
-            deliverables=[item.required_output for item in steps],
+            preparation=preparation,
+            deliverables=[dependencies[part] for part in preparation] + [item.required_output for item in steps],
             max_model_calls=estimated_calls,
             # Routing estimate only; not a runtime cap or user budget.
             max_tokens=min(1_000_000, estimated_calls * 32_000),

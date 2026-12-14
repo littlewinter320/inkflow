@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -14,7 +13,7 @@ from .project import InkFlowProject
 from .planning_pipeline import load_active_planning, synchronize_v2_projection
 from .project_lock import project_write_lock_sync
 from .outline_context import outline_sections
-from .retrieval import HybridRetriever, load_reference_cards
+from .retrieval import HybridRetriever, RetrievalInputs, load_reference_cards, reference_entries
 from .narrative_memory import NARRATIVE_COMPARISON_CONTRACT
 from .story_promises import chapter_ending_contract, packet_ending_contract, planning_promises, thread_catalog
 from .schemas import ArcPlan, ContextPacket, ContextSection, PlanBundle, VolumePlan
@@ -437,9 +436,11 @@ class ContextBuilder:
             "review": 3,
             "revise": 1,
         }[mode]
-        recent_for_patterns = database.recent_accepted_chapters(chapter_no, limit=max(6, effective_recent_limit))
+        # 一次读取版本和正文。仍逐章验哈希，且不把原始数据库字段带入模型资料。
+        recent_for_patterns = database.recent_accepted_chapters(
+            chapter_no, limit=max(6, effective_recent_limit), include_content=True)
         for item in recent_for_patterns:
-            canonical = database.canonical_chapter_content(int(item["chapter_no"]))
+            canonical = item.pop("content_text")
             if canonical is None:
                 # Legacy rows may predate DB-owned text. A Markdown projection
                 # is usable only while it still matches the accepted hash.
@@ -538,7 +539,9 @@ class ContextBuilder:
         stable_batch_order = bool(batch_binding and batch_binding["root"] == self.project.root.resolve()
             and int(batch_binding["manifest"]["start_chapter_no"]) <= chapter_no
             <= int(batch_binding["manifest"]["end_chapter_no"]))
-        reference_cards = self._load_reference_cards(limit=6)
+        # 参考卡和检索候选共用这次读取，按文件原序号保持前六份的选择范围。
+        entries = list(reference_entries(self.project))
+        reference_cards = [entry for index, entry in entries if index < 6]
         chapter = database.get_chapter(chapter_no)
         # 只提升当前卡明确要求推进/兑现的线索，未来窗口不构成提前揭谜的授权。
         foreshadow_targets = [str(value) for key in ("foreshadow_advance", "payoff") for value in card.get(key) or []]
@@ -552,6 +555,8 @@ class ContextBuilder:
             history_query,
             role=self.actor,
             chapter_no=chapter_no,
+            prepared=RetrievalInputs(chapter_no, self.actor, brief.genre, facts, thread_state, task_preferences,
+                                     [entry for _, entry in entries]),
             chapter_version=int(chapter["version"]) if chapter else None,
             quality_preset=self.quality_preset if self.retrieval_policy_version >= 2 else None,
             context_token_budget=max(1800, self.soft_token_limit // 5)
@@ -610,8 +615,12 @@ class ContextBuilder:
                 "available": len(ordered_facts), "loaded": len(mandatory_facts),
                 "deferred": len(ordered_facts) - len(mandatory_facts),
                 "policy": "未装入不代表不存在；涉及更早经历或状态变动须按人物、物件和事件定点回源。必要原记录及全局硬规则不摘要。"}
-        state_facts = [item for item in mandatory_facts if item["predicate"].startswith(("state.", "knows.", "believes.")) or item.get("epistemic_kind") != "objective"]
-        general_facts = [item for item in mandatory_facts if item not in state_facts]
+        # 单次稳定分组，避免对每条事实逐条比较已经收集的认知记录。
+        general_facts, state_facts = [], []
+        for item in mandatory_facts:
+            is_state = (item["predicate"].startswith(("state.", "knows.", "believes."))
+                        or item.get("epistemic_kind") != "objective")
+            (state_facts if is_state else general_facts).append(item)
         if self.prompt_cache_layout_version >= 29 and self.cache_policy != "standard":
             # 新版只把硬世界规则放到稳定前缀：普通历史即使入选，也随当前章和同版状态进入动态资料。
             common_fact_ids = [str(item["fact_id"]) for item in general_facts
@@ -1196,8 +1205,9 @@ class ContextBuilder:
             if packet.estimated_tokens < before_metadata_compaction:
                 packet.warnings.append("检索资料无损精简了重复内容及机器审计字段；来源条目、原句、编号、章节和版本保留，完整审计仍在本地。")
                 packet.estimated_tokens = _packet_input_tokens(packet, protected_input)
-        self._publish_context_status(packet, before_compression, has_protected_input=bool(protected_input),
-                                     protected_input=protected_input, role=self.actor)
+        packet_id, manifest = self._publish_context_status(
+            packet, before_compression, has_protected_input=bool(protected_input),
+            protected_input=protected_input, role=self.actor)
         if packet.estimated_tokens > self.hard_token_limit:
             if named_numbers:
                 required = [{"chapter_no": number,
@@ -1252,7 +1262,7 @@ class ContextBuilder:
             omitted.append({"preference_id": identity, "text": item["text"],
                             "status": item.get("status", "active"), "reason": reason})
         selection = {"chapter_no": chapter_no, "mode": mode, "actor": self.actor, "task": task,
-            "recorded_at": utc_now(), "context_packet_id": content_hash(packet.to_model_prompt()),
+            "recorded_at": utc_now(), "context_packet_id": packet_id,
             "voice_budget_tokens": 8_000, "voice_selected_tokens": estimate_tokens(voice_content),
             "selected": [{**item, "usage_source": usage_sources[str(item["preference_id"])]}
                          for item in available_by_id.values() if str(item["preference_id"]) in usage_sources],
@@ -1263,12 +1273,11 @@ class ContextBuilder:
                 if isinstance(item, dict) and item.get("建议编号", item.get("技能编号"))
                 and "craft:" + item.get("建议编号", item.get("技能编号", "")) in section.source_ids],
             "meaning": "已完整装入最终编译上下文，不表示模型已经正确采用；candidate仍是未确认参考。"}
-        database.set_metadata("preference.selection", selection)
-        database.set_metadata(f"preference.selection:{chapter_no}:{mode}:{self.actor}", selection)
-        from .retrieval_lifecycle import packet_feedback_manifest
-        manifest = packet_feedback_manifest(packet, self.retriever.last_diagnostics, role=self.actor)
+        # 两种索引指向同版偏好，连同反馈依据一次落库。保留旧任务查询使用的原键。
+        indices = {"preference.selection": selection, f"preference.selection:{chapter_no}:{mode}:{self.actor}": selection}
         if manifest["query_hash"] and manifest["sources"]:
-            database.set_metadata("retrieval.packet:" + content_hash(packet.to_model_prompt()), manifest)
+            indices["retrieval.packet:" + packet_id] = manifest
+        database.set_metadata_many(indices)
         return packet
 
     def _quality_guidance(self) -> str:
@@ -2110,8 +2119,8 @@ class ContextBuilder:
         has_protected_input: bool = False,
         protected_input: str = "",
         role: str = "writer",
-    ) -> None:
-        """Save prepared materials with their originating task, independently of request outcomes."""
+    ) -> tuple[str, dict]:
+        """发布本次备料的可视化与来源记录，返回同版请求哈希和反馈清单。"""
         from .runtime import active_runtime
         from .task_settings import active_task_settings
         runtime = active_runtime.get()
@@ -2119,6 +2128,7 @@ class ContextBuilder:
         soft_sections = [item for item in packet.sections if not item.hard]
         hard_sections = [item for item in packet.sections if item.hard]
         def scaled(tokens: int) -> int:
+            """沿用当前角色的估算倍率，不把预算估值当成已用量。"""
             return math.ceil(tokens * self.input_token_factor)
         ratio = packet.estimated_tokens / max(1, self.hard_token_limit)
         status = "safe" if ratio < 0.7 else "watch" if ratio < 0.9 else "near_limit"
@@ -2135,15 +2145,27 @@ class ContextBuilder:
         comparable = previous_updated_at and previous.get("input_token_factor", 1.0) == self.input_token_factor
         previous_estimated = int(previous.get("estimated_tokens") or 0) if previous_updated_at else 0
         updated_at = utc_now()
-        model_sections = packet.model_sections()
-        prefix_sections = [item for item in model_sections if item.cache_scope in {"global", "book", "canon"}]
-        prefix_hashes = {
-            item.key: hashlib.sha256((
-                f"## {item.key}. {item.title}\n\n{item.model_content()}\n\n"
-                f"来源：{', '.join(sorted(item.source_ids))}"
-            ).encode("utf-8")).hexdigest()
-            for item in prefix_sections
-        }
+        # 每段只渲染一次，同时用于用量、变更标记和资料预览。保留原有前缀顺序与哈希算法。
+        rendered = [(item, item.model_content()) for item in packet.model_sections()]
+        prefix, suffix = packet.render_prompt_parts(rendered)
+        prompt = prefix + suffix
+        input_hash = content_hash(protected_input)
+        input_tokens = scaled(estimate_tokens(protected_input)) if protected_input else 0
+        prefix_hashes = {}
+        allocations = []
+        previous_hashes = {}
+        for old in previous.get("budget_allocation", []):
+            previous_hashes.setdefault(old.get("key"), old.get("content_hash"))
+        for item, text in rendered:
+            if item.cache_scope in {"global", "book", "canon"}:
+                prefix_hashes[item.key] = content_hash(
+                    f"## {item.key}. {item.title}\n\n{text}\n\n来源：{', '.join(sorted(item.source_ids))}")
+            digest = content_hash(text)
+            allocations.append({
+                "key": item.key, "title": item.title, "estimated_tokens": scaled(estimate_tokens(text)),
+                "hard": item.hard, "source_count": len(item.source_ids),
+                "changed": previous_hashes.get(item.key) != digest, "content_hash": digest,
+            })
         prefix_history = previous.get("prefix_history_by_role") or {}
         if not isinstance(prefix_history, dict):
             prefix_history = {}
@@ -2153,7 +2175,7 @@ class ContextBuilder:
         prefix_history[role] = prefix_hashes
         payload = {
             "project_id": self.project.project_id,
-            "packet_hash": content_hash(packet.to_model_prompt() + content_hash(protected_input)),
+            "packet_hash": content_hash(prompt + input_hash),
             "source_revision": project_source_revision(self.project.root, self.project.internal),
             "updated_at": updated_at,
             "chapter_no": None if role == "coordinator" else packet.chapter_no,
@@ -2170,8 +2192,8 @@ class ContextBuilder:
                 "DeepSeek" if self.cache_policy == "deepseek" else "通用") + "本地保守估算，非官方分词器")
                 if self.input_token_factor != 1 else "通用本地估算",
             "input_budget_scope": "to_model_prompt编译资料及调用者protected_input；Provider另核系统契约、Schema、追加指令和输出预算。",
-            "protected_input_tokens": scaled(estimate_tokens(protected_input)) if protected_input else 0,
-            "protected_input_hash": content_hash(protected_input) if protected_input else None,
+            "protected_input_tokens": input_tokens,
+            "protected_input_hash": input_hash if protected_input else None,
             "before_compression_tokens": scaled(before_compression),
             "previous_updated_at": previous_updated_at,
             "previous_estimated_tokens": previous_estimated if comparable else None,
@@ -2213,28 +2235,18 @@ class ContextBuilder:
                 for item in soft_sections
             ],
             "compression_applied": before_compression > packet.estimated_tokens,
-            "budget_allocation": [
-                {
-                    "key": item.key,
-                    "title": item.title,
-                    "estimated_tokens": scaled(estimate_tokens(item.model_content())),
-                    "hard": item.hard,
-                    "source_count": len(item.source_ids),
-                    "changed": next((old.get("content_hash") != content_hash(item.model_content()) for old in previous.get("budget_allocation", []) if old.get("key") == item.key), True),
-                    "content_hash": content_hash(item.model_content()),
-                }
-                for item in model_sections
-            ] + ([{"key": "INPUT", "title": "本次正文与交接说明", "estimated_tokens": scaled(estimate_tokens(protected_input)),
-                "hard": True, "source_count": 1, "content_hash": content_hash(protected_input),
-                "changed": previous.get("protected_input_hash") != content_hash(protected_input)}] if protected_input else []),
+            "budget_allocation": allocations + ([{
+                "key": "INPUT", "title": "本次正文与交接说明", "estimated_tokens": input_tokens,
+                "hard": True, "source_count": 1, "content_hash": input_hash,
+                "changed": previous.get("protected_input_hash") != input_hash}] if protected_input else []),
             "retrieval_diagnostics": self.retriever.last_diagnostics,
             "cache_prefix": {
                 "role": role,
                 "changed_sections": changed_keys,
                 "first_changed_section": changed_keys[0] if changed_keys else None,
                 "reason": "首次记录该角色参考资料" if not old_hashes else ("参考资料内容、标题或来源已变化" if changed_keys else "参考资料未变化；仍须核对模型、系统契约及供应商缓存是否可用"),
-                "estimated_prefix_tokens": scaled(estimate_tokens(packet.model_prompt_parts()[0])),
-                "reference_prefix_hash": content_hash(packet.model_prompt_parts()[0]),
+                "estimated_prefix_tokens": scaled(estimate_tokens(prefix)),
+                "reference_prefix_hash": content_hash(prefix),
             },
             "prefix_history_by_role": prefix_history,
             "warnings": packet.warnings,
@@ -2245,12 +2257,13 @@ class ContextBuilder:
             self.project.db.set_metadata("retrieval.packet:" + payload["packet_hash"], manifest)
         atomic_write_text(status_path, json_dumps(payload))
         atomic_write_text(role_path, json_dumps({**payload, "material_contents": [
-            {"key": item.key, "title": item.title, "content": item.model_content()} for item in model_sections]
+            {"key": item.key, "title": item.title, "content": text} for item, text in rendered]
             + ([{"key": "INPUT", "title": "本次正文与交接说明", "content": protected_input}] if protected_input else [])}))
         atomic_write_text(self.project.internal / f"context-status-{role}-summary.json", json_dumps({
             key: payload[key] for key in ("project_id", "actor", "updated_at", "packet_hash", "chapter_no", "material_scope", "task", "task_id", "run_id",
                 "estimated_tokens", "change_since_previous_tokens", "budget_allocation", "record_kind",
                 "configured_hard_limit_tokens", "hard_limit_tokens", "output_reserve_tokens", "input_token_factor", "estimation_method")}))
+        return content_hash(prompt), manifest
 
 
 def _fact_for_model(item: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:

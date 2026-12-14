@@ -6,6 +6,8 @@ import os
 import re
 import sqlite3
 import uuid
+from collections import Counter
+from threading import Lock
 from contextlib import contextmanager
 from dataclasses import replace
 from collections.abc import Callable
@@ -1381,37 +1383,65 @@ def _owner_process_alive(owner_id: str) -> bool | None:
     return True
 
 
+# 只存放经实际正文核验过的摘要值和字数，不持有原文、路径或书籍状态。
+_CHARACTER_COUNTS: dict[str, int] = {}
+_CHARACTER_LOCK = Lock()
+
+
+def _verified_character_count(content: str | None, digest: str) -> int | None:
+    """每次先核实际内容。手改即失效，缓存只节省未变正文的重复字符扫描。"""
+    if content is None or content_hash(content) != digest:
+        return None
+    cached = _CHARACTER_COUNTS.get(digest)
+    if cached is not None:
+        return cached
+    count = effective_character_count(content)
+    with _CHARACTER_LOCK:
+        if digest not in _CHARACTER_COUNTS and len(_CHARACTER_COUNTS) >= 8192:
+            _CHARACTER_COUNTS.pop(next(iter(_CHARACTER_COUNTS)))
+        _CHARACTER_COUNTS[digest] = count
+    return count
+
+
 class StudioService:
     def __init__(self, project: InkFlowProject):
         self.project = project
         self.db = StudioDatabase(project.internal / "studio.db")
 
     def dashboard(self) -> dict[str, Any]:
-        """计算项目进度只需有效字数；段落、对白和阅读时长留给单篇文档。"""
+        """按章核对当前内容，统计有效字数与连续正史进度，保留界面需要的目录字段。"""
         brief = self.project.db.get_brief()
         plan = self.project.db.get_current_plan_bundle()
+        total_characters = written_characters = written = written_through = 0
+        accepted_numbers = set()
+        chapter_catalog = []
+        counts = Counter()
         with self.project.db.connect() as connection:
-            chapters = [dict(row) for row in connection.execute("SELECT * FROM chapters ORDER BY chapter_no")]
-        total_characters = 0
-        written_characters = 0
-        counted_chapters = []
-        for chapter in chapters:
-            canonical = chapter.get("content_text")
-            characters = 0
-            if canonical is not None and content_hash(canonical) == chapter["content_hash"]:
-                characters = effective_character_count(canonical)
-            else:
-                path = self.project.root / chapter["path"]
-                if path.is_file():
-                    projected = path.read_text(encoding="utf-8")
-                    if content_hash(projected) == chapter["content_hash"]:
-                        characters = effective_character_count(projected)
-            written_characters += characters
-            if characters:
-                counted_chapters.append(chapter)
-            if chapter["status"] == "accepted":
-                total_characters += characters
-        accepted_numbers = {int(chapter["chapter_no"]) for chapter in counted_chapters if chapter["status"] == "accepted"}
+            # 流式处理，只保留界面字段，避免为一次进度刷新将整本正文驻留到返回时。
+            has_text = any(row["name"] == "content_text" for row in connection.execute("PRAGMA table_info(chapters)"))
+            body = "content_text" if has_text else "NULL"
+            for chapter in connection.execute(f"""SELECT chapter_no,status,title,version,path,content_hash,
+                    {body} AS content_text FROM chapters ORDER BY chapter_no"""):
+                number = int(chapter["chapter_no"])
+                counts[chapter["status"]] += 1
+                # 丢弃记录保留在审计中，不再作为当前文件或写作进度展示。
+                if chapter["status"] == "discarded":
+                    continue
+                chapter_catalog.append({"id": chapter["path"], "relative_path": chapter["path"], "kind": "chapter",
+                    "label": f"第 {number} 章", "is_current": True,
+                    **{key: chapter[key] for key in ("chapter_no", "status", "title", "version")}})
+                characters = _verified_character_count(chapter["content_text"], chapter["content_hash"])
+                if characters is None:
+                    path = self.project.root / chapter["path"]
+                    if path.is_file():
+                        characters = _verified_character_count(path.read_text(encoding="utf-8"), chapter["content_hash"])
+                if characters:
+                    written += 1
+                    written_characters += characters
+                    written_through = number
+                    if chapter["status"] == "accepted":
+                        total_characters += characters
+                        accepted_numbers.add(number)
         accepted_through = 0
         while accepted_through + 1 in accepted_numbers:
             accepted_through += 1
@@ -1433,18 +1463,14 @@ class StudioService:
         threads = self.project.db.open_threads()
         from .story_promises import thread_catalog
         catalog = thread_catalog(self.project, plan, include_plans=chapter_outline["state"] != "needs_attention")
-        status = {**self.project.db.project_status(), "open_threads": len(threads)}
-        status["chapters"] = {state: sum(chapter["status"] == state for chapter in chapters)
-                              for state in {chapter["status"] for chapter in chapters}}
+        status = self.project.db.project_status(chapter_counts=dict(counts), open_thread_count=len(threads))
         return {
             "project_id": self.project.project_id,
             "root": str(self.project.root),
             "recovery_warnings": self.project.recovery_warnings,
             "brief": brief.model_dump(mode="json"),
             "status": status,
-            "chapter_catalog": [{"id": chapter["path"], "relative_path": chapter["path"], "kind": "chapter",
-                "label": f"第 {chapter['chapter_no']} 章", "is_current": True,
-                **{key: chapter[key] for key in ("chapter_no", "status", "title", "version")}} for chapter in chapters],
+            "chapter_catalog": chapter_catalog,
             "current_plan": (
                 {
                     "volume": plan.current_volume.model_dump(mode="json"),
@@ -1461,10 +1487,10 @@ class StudioService:
             "chapter_outline": chapter_outline,
             "written_characters": written_characters,
             "chapter_progress": {
-                "written": len(counted_chapters),
-                "awaiting_review": sum(chapter["status"] != "accepted" for chapter in counted_chapters),
+                "written": written,
+                "awaiting_review": written - len(accepted_numbers),
                 "accepted": len(accepted_numbers),
-                "written_through": max((int(chapter["chapter_no"]) for chapter in counted_chapters), default=0),
+                "written_through": written_through,
                 "accepted_through": accepted_through,
             },
             "quality_hold": self.project.latest_accepted_quality_hold(),
@@ -1475,7 +1501,25 @@ class StudioService:
             and pending.get("run_id") else None,
         }
 
-    def tree(self) -> dict[str, Any]:
+    def workspace_view(self, *, previous_tree: str = "", previous_dashboard: str = "") -> dict[str, Any]:
+        """一次生成进度和目录。只省去未变视图的传输，不沿用旧文件元数据或业务判断。"""
+        dashboard = self.dashboard()
+        tree = self.tree(chapter_catalog=dashboard["chapter_catalog"])
+        result = {}
+        for name, view, previous in (("dashboard", dashboard, previous_dashboard), ("tree", tree, previous_tree)):
+            revision = content_hash(json_dumps(view, indent=None))
+            result[f"{name}_revision"] = revision
+            if revision != previous:
+                result[name] = view
+        return result
+
+    def tree(self, *, chapter_catalog: list[dict] | None = None) -> dict[str, Any]:
+        """目录独立请求只取一次元数据；联合刷新沿用本次仪表盘的同版记录。"""
+        if chapter_catalog is None:
+            with self.project.db.connect() as connection:
+                chapter_catalog = [dict(row) for row in connection.execute(
+                    "SELECT chapter_no,status,title,version,path AS relative_path FROM chapters WHERE status != 'discarded'")]
+        records = {item["chapter_no"]: item for item in chapter_catalog}
         items: list[dict[str, Any]] = []
         for name, label, kind in (
             ("BOOK.md", "书籍设定", "book"),
@@ -1494,7 +1538,7 @@ class StudioService:
         for path in sorted((self.project.root / "chapters").glob("*.md")):
             match = re.search(r"chapter_(\d+)", path.name)
             chapter_no = int(match.group(1)) if match else None
-            record = self.project.db.get_chapter(chapter_no) if chapter_no else None
+            record = records.get(chapter_no) if chapter_no else None
             label = f"第 {chapter_no} 章" if chapter_no else path.stem
             if path.name.endswith(".draft.md"):
                 label += " · 草稿"
@@ -1507,7 +1551,7 @@ class StudioService:
                     kind="chapter",
                     extra={"chapter_no": chapter_no, "status": (record or {}).get("status", "file"),
                            "title": (record or {}).get("title"), "version": (record or {}).get("version"),
-                           "is_current": bool(record and path == self.project.root / record["path"])},
+                           "is_current": bool(record and path == self.project.root / record["relative_path"])},
                 )
             )
 

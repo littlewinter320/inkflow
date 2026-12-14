@@ -16,73 +16,110 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def workflow_failure_reason(result: Any) -> str:
-    """读取工作流的当前真实原因，保留作者交接边界，不读取任意模型资料。"""
+def same_review_version(chapter: dict | None, record: dict | None) -> bool:
+    """只确认报告对应当前版本和正文哈希；通过状态、证据及权限必须另核。"""
+    return bool(chapter and record and record["chapter_version"] == chapter["version"]
+                and record["report"].source_hash == chapter["content_hash"])
+
+
+def same_acceptance_version(chapter: dict | None, receipt: Any) -> bool:
+    """核对已提交版本，不代替文件投影、审查身份和附件完成检查。"""
+    return bool(chapter and chapter["status"] == "accepted" and isinstance(receipt, dict)
+                and receipt.get("version") == chapter["version"]
+                and receipt.get("content_hash") == chapter["content_hash"])
+
+
+def post_commit_pending(result: dict) -> bool:
+    """已入库且投影待恢复时，即使旧结果缺少收尾字段也不能提示全部完成。"""
+    return result.get("post_commit_status") == "waiting_condition" or (
+        result.get("status") == "accepted" and result.get("projection_status") == "pending")
+
+
+def workflow_outcome(result: Any) -> tuple[str, str]:
+    """一次遍历受控节点，同时得出执行状态与原始失败原因，不从自由文本猜成功。"""
     if not isinstance(result, dict):
-        return ""
+        return "completed", ""
+    status = result.get("status")
+    gate = str(result.get("gate") or "")
     placeholders = {"任务未完成", "本次操作未完成", "本次未完成", "尚未完成"}
-    gate = str(result["gate"]) if result.get("gate") else ""
-    if gate and gate.rstrip("。.!！ ") not in placeholders:
-        return gate
-    # An explicit author handoff is a control boundary, not a failed recovery node.
-    # Dashboard status is a data object; tuple membership also accepts non-enum values safely.
-    if result.get("status") in ("waiting_user", "needs_input"):
-        return gate
-    resumable_boundary = result.get("resumable") is True and result.get("status") == "interrupted"
-    failed = not resumable_boundary and (
-        result.get("status") in ("failed", "gate_stop", "needs_revision", "interrupted")
-        or result.get("stop_reason") or gate
-    )
-    reason = next((value.strip() for key in ("stop_reason", "detail", "reason", "summary")
-        if isinstance(value := result.get(key), str) and value.strip()
-        and value.strip().rstrip("。.!！ ") not in placeholders), "") if failed else ""
-    if reason:
-        return reason
-    # 外层只有“未完成”时继续找停止节点，避免把其实际缺项覆盖成空泛状态。
-    nested = workflow_failure_reason(result.get("result"))
-    if nested:
-        return nested
-    steps = result.get("steps")
-    if isinstance(steps, list):
-        nested = next((reason for step in steps if (reason := workflow_failure_reason(step))), "")
-        if nested:
-            return nested
-    return gate or ("任务未完成" if failed else "")
+    handoff = status in ("waiting_user", "needs_input")
+    resumable = result.get("resumable") is True and status == "interrupted"
+
+    # 保留原来的来源顺序：当前具体阻断、作者交接、明确失败原因、子步骤、占位提示。
+    failed = not resumable and (status in ("failed", "gate_stop", "needs_revision", "interrupted")
+                                or result.get("stop_reason") or gate)
+    reason = gate if handoff or gate.rstrip("。.!！ ") not in placeholders else ""
+    if failed and not reason and not handoff:
+        reason = next((value.strip() for key in ("stop_reason", "detail", "reason", "summary")
+                       if isinstance(value := result.get(key), str) and value.strip()
+                       and value.strip().rstrip("。.!！ ") not in placeholders), "")
+
+    children = [result.get("result")]
+    if isinstance(result.get("steps"), list):
+        children.extend(result["steps"])
+    states = set()
+    for child in children:
+        if isinstance(child, dict):
+            child_status, child_reason = workflow_outcome(child)
+            states.add(child_status)
+            if not reason and not handoff:
+                reason = child_reason
+    if not reason and failed and not handoff:
+        reason = gate or "任务未完成"
+
+    # 等待和提交后收尾是控制边界。子步骤的错误仍可供诊断，不把边界重分类为重做。
+    if post_commit_pending(result) or result.get("verdict") in (
+            "unknown", "patch", "replan", "revise", "insufficient_context"):
+        return "waiting_condition", reason
+    if handoff:
+        return "waiting_user", reason
+    if resumable or status in ("needs_evidence", "waiting_condition"):
+        return "waiting_condition", reason
+    if "failed" in states or reason:
+        return "failed", reason
+    if "waiting_user" in states:
+        return "waiting_user", reason
+    if "waiting_condition" in states:
+        return "waiting_condition", reason
+    if result.get("needs_clarification") is True or result.get("questions"):
+        return "waiting_user", reason
+    return "completed", reason
+
+
+def workflow_failure_reason(result: Any) -> str:
+    """兼容只需要真实失败原因的入口。"""
+    return workflow_outcome(result)[1]
 
 
 def workflow_result_status(result: Any) -> str:
-    """Classify explicit workflow outcomes without guessing from prose."""
-    if not isinstance(result, dict):
-        return "completed"
-    status = result.get("status")
-    if result.get("post_commit_status") == "waiting_condition":
-        return "waiting_condition"
-    if result.get("verdict") in ("unknown", "patch", "replan", "revise", "insufficient_context"):
-        return "waiting_condition"
-    if status == "needs_input":
-        return "waiting_user"
-    if status == "needs_evidence":
-        return "waiting_condition"
-    if status in ("waiting_user", "waiting_condition"):
-        return str(status)
-    if result.get("resumable") is True and status == "interrupted":
-        return "waiting_condition"
+    """兼容只需要业务状态的入口。"""
+    return workflow_outcome(result)[0]
 
-    steps = result.get("steps")
-    children = [result.get("result")]
-    if isinstance(steps, list):
-        children.extend(steps)
-    children = [item for item in children if isinstance(item, dict)]
-    child_statuses = [workflow_result_status(item) for item in children]
-    if "failed" in child_statuses or workflow_failure_reason(result):
-        return "failed"
-    if "waiting_user" in child_statuses:
-        return "waiting_user"
-    if "waiting_condition" in child_statuses:
-        return "waiting_condition"
-    if result.get("needs_clarification") is True or result.get("questions"):
-        return "waiting_user"
-    return "completed"
+
+def _review_gap_explanations(gaps: list[str]) -> list[str]:
+    """只展示已知检查名与原因，避免把模型自由文本、内部来源编号或整段引文塞到对话里。"""
+    from .review_rubric import LABELS
+
+    reasons = []
+    for gap in gaps:
+        name = next((label for label in LABELS.values() if label in gap), "本项检查")
+        if "被判未满足，却没有经核实的硬问题" in gap:
+            reasons.append(f"「{name}」被判未满足，但没有核实到足以要求改稿的证据。需对照原文复核问题分类和结论")
+        elif gap.startswith("评定通过却声称排他冲突"):
+            reasons.append(f"「{name}」评为通过，却又指出两处事实无法同时成立。需核对两处原文并更正结论")
+        elif gap.startswith(("证据尚未支持判断", "待核评定")):
+            reasons.append(f"「{name}」的证据还不足以支持结论。需补核原句和判断依据")
+        elif gap.startswith("审核漏检"):
+            reasons.append(f"缺少「{name}」的检查结果，需补做这一项")
+        elif gap.startswith(("指控正文引文未定位", "指控对照资料未定位")):
+            reasons.append("指出的问题缺少可定位的原句，需核对正文与对照资料")
+        elif gap.startswith("审核未说清"):
+            reasons.append("本章目标、实际变化或对应的两处原句还没核对完整")
+        elif "遗漏memory_patch" in gap:
+            reasons.append("尚未交付本章的记忆候选，需补齐后才能提交")
+        elif "对照声称冲突" in gap:
+            reasons.append("对照资料被判为冲突，但还没有核实到实质矛盾，需复查双方原文")
+    return list(dict.fromkeys(reasons))
 
 
 def review_result_summary(result: dict[str, Any]) -> str:
@@ -116,7 +153,9 @@ def review_result_summary(result: dict[str, Any]) -> str:
         for word, label in (("关系依据", "事件之间的关系"), ("附加证据", "附加引用"), ("引文", "原句引用"), ("来源", "对照资料")):
             if word in gap_text and label not in topics:
                 topics.append(label)
-        reason = "、".join(topics) + "还没核实" if topics else "还有检查未完成"
+        explanations = _review_gap_explanations(gaps)
+        reason = "、".join(topics) + "还没核实" if topics else (
+            f"有 {len(gaps)} 项审核依据待确认，具体项目见审核页" if gaps else "尚未收到完整的核对结果")
         counts = [(label, sum(gap.startswith(prefixes) for gap in gaps)) for label, prefixes in (
             ("设定对照", ("设定《",)), ("伏笔依据", ("承诺 ",)), ("事件关系", ("事件 ",)),
             ("审查指控", ("指控依据待核：",)),
@@ -127,6 +166,10 @@ def review_result_summary(result: dict[str, Any]) -> str:
             other = len(gaps) - sum(count for _, count in counts)
             if other:
                 reason += f"，另有{other}项待核"
+        if explanations:
+            # 同一次补核可能同时缺来源和判定，具体分歧不能被按类型统计的数量覆盖。
+            detail_reason = "。".join(explanations)
+            reason = (reason + "。" if any(count for _, count in counts) else "") + detail_reason
         # 只翻译已有的具体故障；未知失败不猜成断网，也不把未回报用量当零。
         if "incomplete chunked read" in error or "peer closed connection" in error:
             reason += "；补核时连接提前断开，结果没收完整"
@@ -138,6 +181,8 @@ def review_result_summary(result: dict[str, Any]) -> str:
             reason += "；本次资料容量不足"
         elif error:
             reason += "；本次补核没有完成，具体原因保留在任务记录"
+        elif detail.get("status") == "remaining_gaps":
+            reason += "。补核后仍未解决，草稿已保留"
         pending.append(f"{names.get(role, '相关检查')}：{reason}。")
     if pending:
         lines.append("还差什么：\n" + "\n".join(pending))
@@ -163,10 +208,10 @@ def workflow_result_summary(result: Any) -> str:
         status = value.get("status")
         if status in ("unknown", "unavailable"):
             return "本次处理结果尚未确认，请先核对任务记录，再从原断点继续。"
-        failure = workflow_failure_reason(value)
+        outcome, failure = workflow_outcome(value)
         if failure:
             return failure
-        if workflow_result_status(value) in ("waiting_user", "waiting_condition", "failed"):
+        if outcome in ("waiting_user", "waiting_condition", "failed"):
             for key in ("reply", "reason", "gate", "message", "summary", "next_action"):
                 if isinstance(text := value.get(key), str) and text.strip():
                     return text.strip()
@@ -244,6 +289,25 @@ def restored_completed_dialogue(entry: dict[str, Any], task: dict[str, Any], pro
         return ""
     tickets = [item["task_ticket"] for item in events if item.get("type") in {"controller.routed", "workflow.planned"}
                and isinstance(item.get("task_ticket"), dict)]
+    # 连续任务的真实终点、末章提交和任务范围必须一致，不能用计划章号回填旧成功占位。
+    reached = [item for item in events if item.get("stage") == "long_run.progress" and item.get("status") == "target_reached"]
+    if reached:
+        end = tickets[-1].get("end_chapter_no") if tickets else None
+        if (type(end) is not int or end < 1 or any(t.get("end_chapter_no") != end for t in tickets)
+                or reached[-1].get("summary") != f"已达到终点：第 {end} 章进入正史"):
+            return ""
+        # 严格按事件顺序核对，前一章的提交不能用于证明目标章已收稿。
+        start = next((i for i in range(len(events) - 1, -1, -1) if events[i].get("stage") == "long_run.accept"
+            and events[i].get("status") == "started"), None)
+        if start is None or events[start].get("summary") != f"正在核对第 {end} 章的正式提交与记忆":
+            return ""
+        finish = next(i for i in range(len(events) - 1, -1, -1) if events[i] is reached[-1])
+        committed = [e for e in events[start + 1:finish] if e.get("status") == "completed"
+                     and e.get("stage") in ("memory.commit", "long_run.accept")]
+        if (len(committed) != 2 or committed[0]["stage"] != "memory.commit" or committed[1]["stage"] != "long_run.accept"
+                or committed[1].get("summary") != f"第 {end} 章已接收。"):
+            return ""
+        return f"已写到第 {end} 章。第 {end} 章已通过审查，正文和记忆已提交。伏笔索引和知识整理进度可在后台任务中查看。"
     numbers = {item.get("chapter_no") for item in tickets if type(item.get("chapter_no")) is int}
     if (len(numbers) != 1 or not tickets or any(item.get("chapter_no") not in numbers
             or item.get("end_chapter_no") not in (None, item.get("chapter_no")) for item in tickets)):

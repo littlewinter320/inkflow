@@ -45,7 +45,14 @@
 .create-project-modes > button span { color: var(--muted); font-size: 12px; }
 :root[data-theme] .create-project-modes > button[aria-pressed="true"] { border-color: var(--accent-dim); background: linear-gradient(115deg, var(--accent-soft), color-mix(in srgb, var(--panel) 65%, transparent)); box-shadow: inset 3px 0 var(--accent), inset 0 1px 0 var(--glass-glint, #ffffff30); }
 .create-project-idea-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 13px; }
-.create-project-ideas { display: grid; gap: 16px; margin-top: 26px; }
+/* 宽屏并排比较每本书的开场与高潮，窄屏按本排列，保留完整内容。 */
+.create-project-ideas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; margin-top: 26px; }
+.create-project-ideas:has(article + article) .create-project-idea { display: flex; flex-direction: column; padding: 18px; }
+.create-project-ideas:has(article + article) dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.create-project-ideas:has(article + article) .create-project-idea > button { margin-top: auto; }
+.create-project-idea > header span { overflow-wrap: anywhere; }
+.create-project-idea > header span:last-child { flex-shrink: 0; }
+.create-project-idea dl > div:nth-child(-n+3) dt { color: var(--theme-ink, var(--accent)); font-weight: 600; }
 .create-project-idea { min-width: 0; padding: 21px 23px; border: 1px solid var(--line); border-radius: 15px; background: color-mix(in srgb, var(--panel) 68%, transparent); }
 .create-project-idea.selected { border-color: var(--accent-dim); box-shadow: inset 3px 0 var(--accent), inset 0 1px 0 var(--glass-glint, #ffffff30); }
 .create-project-idea > header { display: flex; justify-content: space-between; gap: 10px; color: var(--theme-ink, var(--accent)); font-size: 11px; }
@@ -73,6 +80,22 @@
 .create-project-feedback p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .create-project-feedback p.form-error { color: var(--red); margin-bottom: 6px; }
 .create-project-feedback small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+/* 构思进度按请求分段。等待态只有明暗变化，成功和未完成各自显示终态。 */
+.create-idea-progress { margin-bottom: 14px; color: var(--muted); font-size: 12px; }
+.create-idea-total { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; }
+.create-idea-total strong { color: var(--text); font-weight: 600; }
+.create-idea-total span { font-variant-numeric: tabular-nums; }
+.create-idea-progress ol { display: flex; gap: 10px; margin: 10px 0 5px; padding: 0; list-style: none; }
+.create-idea-progress li { flex: 1; min-width: 0; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.create-idea-progress li::before { content: ""; display: block; height: 5px; margin-bottom: 5px; border-radius: 8px; background: var(--accent); animation: create-idea-pulse 1.6s ease-in-out infinite alternate; }
+.create-idea-progress li[data-phase="received"] { color: var(--theme-ink, var(--accent)); }
+.create-idea-progress li[data-phase="failed"] { color: var(--red); }
+.create-idea-progress li:is([data-phase="received"], [data-phase="failed"])::before { animation: none; background: currentColor; }
+.create-idea-progress small { font-size: 11px; line-height: 1.6; }
+@keyframes create-idea-pulse { from { opacity: .18; } to { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) {
+  .create-idea-progress li:not([data-phase="received"], [data-phase="failed"])::before { animation: none; opacity: .35; }
+}
 .create-project-footer-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 9px; }
 .create-project-footer-actions > button:first-child { margin-right: auto; }
 .create-project-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

@@ -10,7 +10,7 @@ import warnings
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar, get_args, get_origin
 from uuid import uuid4
@@ -21,12 +21,12 @@ from pydantic import BaseModel, ValidationError, create_model
 from pydantic_core import PydanticUndefined
 
 from .config import Settings
-from .errors import ConfigurationError, ProviderError
+from .errors import ConfigurationError, ProviderError, ValidationGateError
 from .utils import atomic_write_text, content_hash, json_dumps, strip_json_fence, estimate_tokens, effective_character_count
 from .runtime import COMPLETION_ATTEMPT_LIMIT, active_generation_attempt_limit, active_generation_request_id, active_runtime, ensure_run_runtime
 from .model_usage import ModelAttempt, UsageLedger, aggregate_usage, normalized_usage, input_prefix_fingerprints, _task_attempt_limit_error, price_snapshot
 from .role_protocol import normalize_role, roles_for_mode
-from .schemas import ProviderProbe
+from .schemas import BookOutlineV2, ParagraphExpansionPlan, ProviderProbe, VolumeDetailV2
 from .task_settings import active_task_settings
 from .session_context import SessionContext
 
@@ -449,6 +449,20 @@ def _report_invalid_output(exc: Exception, role: str | None, attempt: int, *,
 
 
 def _generation_schema(output_model: type[T]) -> dict[str, Any]:
+    """只缓存静态合同，动态角色/补丁模型每次重建。副本防止某次请求变更后续请求的结构。"""
+    if output_model.__module__ == "inkflow.schemas":
+        return deepcopy(_static_generation_schema(output_model))
+    return _build_generation_schema(output_model)
+
+
+@lru_cache(maxsize=64)
+def _static_generation_schema(output_model: type[T]) -> dict[str, Any]:
+    """仅保留内置类型定义，不持有任务、原文或运行时产生的字段限制。"""
+    return _build_generation_schema(output_model)
+
+
+def _build_generation_schema(output_model: type[T]) -> dict[str, Any]:
+    """构造既有输出协议，保留历史证据归因要求与字段顺序。"""
     schema = output_model.model_json_schema()
     # Historical reports may omit attribution; new model outputs must explicitly classify it.
     for name in ("ReviewAssessment", "ReviewSourceComparison"):
@@ -462,6 +476,10 @@ def _generation_schema(output_model: type[T]) -> dict[str, Any]:
     return schema
 
 
+class PlanningBodyExpansion(ParagraphExpansionPlan):
+    """规划正文增补与小说正文补写分开记账，不能跨用途恢复。"""
+
+
 @dataclass
 class _DraftFieldRepair:
     original: dict[str, Any]
@@ -473,6 +491,24 @@ class _DraftFieldRepair:
     merge_parent: tuple[_DraftFieldRepair, type[BaseModel]] | None = None
 
     def merge(self, patch: BaseModel, output_model: type[T]) -> T:
+        """按原始位置合并字段或插段，最终仍由完整目标模型校验。"""
+        if isinstance(patch, PlanningBodyExpansion):
+            if output_model not in (BookOutlineV2, VolumeDetailV2) or self.paths != [("body",)]:
+                raise ValidationGateError("规划增补和原候选不匹配，未合并。")
+            lines = self.original["body"].split("\n")
+            extras: dict[int, list[str]] = {}
+            used: set[str] = set()
+            for edit in patch.insertions:
+                text = edit.content.strip()
+                if edit.before_paragraph > len(lines) or not text or text in self.original["body"] or text in used:
+                    raise ValidationGateError("规划增补位置越界或内容重复，保留原候选。")
+                used.add(text)
+                extras.setdefault(edit.before_paragraph, []).append(text)
+            # 倒序插入可保留原行号及所有空行。补后仍短时，下一次从已合并的完整候选继续。
+            for pos in sorted(extras, reverse=True):
+                lines[pos:pos] = extras[pos]
+            updated = {**self.original, "body": "\n".join(lines)}
+            return _model_from_json_content(json.dumps(updated, ensure_ascii=False), output_model)
         combined, supplied = deepcopy(self.original), patch.model_dump(mode="json")
         try:
             for path in self.paths:
@@ -487,6 +523,30 @@ class _DraftFieldRepair:
         parsed = _model_from_json_content(json.dumps(combined, ensure_ascii=False),
             self.merge_parent[1] if self.merge_parent else output_model)
         return self.merge_parent[0].merge(parsed, output_model) if self.merge_parent else parsed
+
+
+def _planning_body_repair(error: ValidationError, model: type[BaseModel], prompt: str) -> _DraftFieldRepair | None:
+    """只有规划正文单独偏短才请求新增段落，保留完整任务与卷表，不重写已交内容。"""
+    if model not in (BookOutlineV2, VolumeDetailV2):
+        return None
+    issues = error.errors(include_input=False, include_url=False)
+    original = getattr(error, "generation_candidate", None)
+    if (len(issues) != 1 or issues[0]["loc"] != ("body",) or issues[0]["type"] != "string_too_short"
+            or not isinstance(original, dict) or not isinstance(original.get("body"), str)):
+        return None
+    body = original["body"]
+    lower = issues[0]["ctx"]["min_length"]
+    if not body.strip() or len(body) >= lower:
+        return None
+    system = _json_system_prompt(
+        "你是原 Writer，本次只为大纲或卷细纲补写规划段落。只交新增内容和插入位置，不重发整份 body。"
+        "按原稿换行从 0 计数，含空行，before_paragraph 是插入前的原行号，末尾为原稿总行数。"
+        "补足关键行动的代价、选择与因果，不重复原文、不改既有顺序、卷章范围、承诺和结局。", PlanningBodyExpansion)
+    data = {"copyedit_evidence": [{"review_context": prompt}], "original_output": original,
+            "line_count": body.count("\n") + 1, "body_characters": len(body),
+            "minimum_extra_characters": lower - len(body), "target_extra_characters": lower - len(body) + 700}
+    return _DraftFieldRepair(original, [("body",)], PlanningBodyExpansion, system,
+                             json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def _review_field_repair(error: ValidationError, output_model: type[BaseModel], role: str | None,
@@ -781,6 +841,26 @@ def _narrow_review_field_repair(error: ValidationError, output_model: type[BaseM
         errors = remaining.errors(include_input=False, include_url=False)
     else:
         return None
+    # 校验器确认所有原句和位置后，篇幅不足或超长只涉及替换文字。
+    # 直接携带结构化差额，避免解析本地化错误措辞或要求模型重新抄写已核原文。
+    length = errors[0].get("ctx", {}) if len(errors) == 1 and errors[0]["loc"] == ("edits",) else {}
+    if (all(type(length.get(k)) is int for k in ("merged_length", "lower", "upper"))
+            and isinstance(original.get("edits"), list) and original["edits"]
+            and all(isinstance(e, dict) and isinstance(e.get("replacement"), str)
+                    and isinstance(e.get("target_excerpt"), str) for e in original["edits"])):
+        paths = [("edits", i, "replacement") for i in range(len(original["edits"]))]
+        model = _sparse_review_model(output_model, original, paths)
+        fixed = length["merged_length"] - sum(effective_character_count(e["replacement"]) for e in original["edits"])
+        system = _json_system_prompt(
+            "你是原 Writer。各修改位置已经逐字核对，原句、顺序和范围已锁定。只按原顺序返回各项 replacement。"
+            "合计有效字数满足 replacement_range，尽量取区间中部。保持原修订目的、叙事声音和上下文衔接。"
+            "篇幅不足时在修改范围内展开必要过程，超长时去除冗余，不重复已有内容或推动额外事件。"
+            "上次替换是未通过的候选，不能把它当成原文。", model)
+        prompt = json.dumps({"copyedit_evidence": [{"review_context": user_prompt}], "original_output": original,
+            "repair_paths": paths, "previous_total": length["merged_length"],
+            "replacement_range": [max(0, length["lower"] - fixed), length["upper"] - fixed]},
+            ensure_ascii=False, separators=(",", ":"))
+        return _DraftFieldRepair(original, paths, model, system, prompt)
     paths = []
     for item in errors:
         location = item["loc"]
@@ -817,13 +897,22 @@ def _narrow_review_field_repair(error: ValidationError, output_model: type[BaseM
 def _review_repair_messages(settings: Settings, payload: dict, content: str,
                             repair: _DraftFieldRepair, original_prompt: str,
                             role: str | None = None) -> tuple[list[dict], dict]:
-    """大补核比较沿用前缀的估算成本，小补核独立发送；价格未知时不赌缓存。"""
+    """比较完整补核和同轮续接。价格未知时，只接受无需增大输入的原消息复用。"""
     standalone = [{"role": "system", "content": repair.system}, {"role": "user", "content": repair.prompt}]
     data = json.loads(repair.prompt)
     # 只删与本轮原输入逐字相同的重复资料，其他依据和原候选原封保留。
+    same_input = False
     for item in data.get("copyedit_evidence", []):
         if item.get("review_context") == original_prompt:
+            same_input = True
             item["review_context"] = "沿用上一轮本次完整审查输入；只补以下错误路径，旧候选未通过校验。"
+    # 同轮完整返回已在上一条 assistant 消息中。仅逐字结构等价时移除重复嵌入的副本。
+    if same_input and isinstance(data.get("original_output"), dict):
+        try:
+            if json_dumps(json.loads(content)) == json_dumps(data["original_output"]):
+                data["original_output"] = "以上一条完整但未通过校验的 assistant 返回为底稿。"
+        except (TypeError, ValueError):
+            pass
     tail = repair.system + "\n\n" + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     continuation = [*deepcopy(payload["messages"]), {"role": "assistant", "content": content}, {"role": "user", "content": tail}]
     fresh = settings.estimate_input_tokens(json.dumps(standalone, ensure_ascii=False))
@@ -834,11 +923,15 @@ def _review_repair_messages(settings: Settings, payload: dict, content: str,
     price = price_snapshot(settings, str(payload["model"]))
     selected = False
     reason = "small_repair" if fresh < 32768 else "unknown_price"
-    if fresh >= 32768 and price.get("input") is not None and price.get("cache_read") is not None:
+    comparable = price.get("input") is not None and price.get("cache_read") is not None
+    if same_input and settings.prompt_cache_layout_version >= 29 and total <= fresh and not comparable:
+        selected, reason = True, "same_input_no_growth"
+    if fresh >= 32768 and comparable:
         cold, cached = float(price["input"]), float(price["cache_read"])
         # 同时按前缀只命中50%的保守情景比较，避免必须满命中才划算的超长续接。
         selected = cold > 0 and prefix * (cached + cold) / 2 + added * cold < fresh * cold
         reason = "estimated_saving" if selected else "no_estimated_saving"
+    if selected:
         limits = settings.model_limits(str(payload["model"]))
         capacity = limits.get("context_tokens")
         if selected and capacity and total + limits.get("max_output_tokens", 0) + 1024 > capacity:
@@ -977,7 +1070,7 @@ def _json_system_prompt(system_prompt: str, output_model: type[T], *, root_first
 
 
 def _review_delivery_prompt(prompt: str, output_model: type[BaseModel], *, legacy: bool = False,
-                           layout_version: int = 18) -> str:
+                           layout_version: int = 18, decision_guide: bool = True) -> str:
     """在末尾提示真实Schema约束；旧布局字节不随新提示变化，保留付费返回恢复能力。"""
     if output_model.__name__ != "ModeCheckOutput":
         return prompt
@@ -996,6 +1089,9 @@ def _review_delivery_prompt(prompt: str, output_model: type[BaseModel], *, legac
         choices = schema.get("$defs", {}).get("ReviewFinding", {}).get("properties", {}).get("conflict_type", {}).get("enum", [])
         opening += ("findings[].conflict_type表示证据关系，仅从" + json.dumps(choices, ensure_ascii=False)
             + "选择；not_blocking不是合法关系，不要把是否阻塞或严重程度填入这个字段。未核实就保留unchecked或insufficient。")
+    if decision_guide and not legacy and layout_version >= 29:
+        from .review_rubric import REVIEW_DECISION_GUIDE
+        opening += REVIEW_DECISION_GUIDE
     return prompt + "\n\n# 交付前字段核对\n" + opening + "根对象及每项assessment均须包含必填字段：" + json.dumps(required, ensure_ascii=False, separators=(",", ":")) + (
         "\n每项检查的criterion是项目名称，status是判断，只能为met、partial、failed、data_missing。"
         "不得把motivation等项目名称填到status，也不得用评分代替判断；依据不足明确data_missing。"
@@ -1656,14 +1752,9 @@ class DeepSeekProvider:
             if session_context is not None:
                 payload["messages"] = deepcopy(session_context.messages)
                 prefix_diagnostic["session_context"] = session_context.diagnostic
-                prefix_diagnostic["session_context_status"] = session_context.diagnostic["status"]
-                prefix_diagnostic["session_context_revision"] = session_context.revision
-                prefix_diagnostic["session_context_reused_blocks"] = session_context.diagnostic["reused_blocks"]
-                prefix_diagnostic["session_context_patched_blocks"] = session_context.diagnostic.get("patched_blocks", 0)
-                for name in ("compaction_pending", "natural_boundary", "emergency_compaction", "inactive_blocks", "handoff_records",
-                             "inactive_estimated_tokens", "retired_material_pressure"):
-                    prefix_diagnostic["session_context_" + name] = session_context.diagnostic.get(name)
-                prefix_diagnostic["message_layout"] = "system/persistent-history/current-blocks"
+                prefix_diagnostic.update(session_context.usage_fields())
+                if session_context.diagnostic["status"] != "standalone":
+                    prefix_diagnostic["message_layout"] = "system/persistent-history/current-blocks"
         url = f"{self.settings.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         if not api_key:
@@ -1950,11 +2041,22 @@ class DeepSeekProvider:
                 if retry_kind != "transport":
                     format_failures += 1
                 can_retry = attempt + 1 < attempts and (retry_kind == "transport" or format_failures < format_attempts)
-                review_repair = (_review_field_repair(exc, request_model, agent_role,
-                    field_repair.prompt if field_repair else user_prompt,
-                    sparse=self.settings.prompt_cache_layout_version >= 19,
-                    compact_instructions=self.settings.prompt_cache_layout_version >= 20)
-                    if isinstance(exc, ValidationError) and response_complete else None)
+                review_repair = None
+                merged_length_issue = False
+                if isinstance(exc, ValidationError) and response_complete:
+                    # 合并后仍短的错误带有新的完整规划，不能把增补请求再逐层包入下一轮。
+                    if agent_role == "writer" and (field_repair is None or request_model is PlanningBodyExpansion):
+                        review_repair = _planning_body_repair(exc, output_model, user_prompt)
+                    merged_length_issue = (field_repair is not None and exc.title == output_model.__name__
+                        and any("merged_length" in item.get("ctx", {}) for item in exc.errors(include_input=False)))
+                    if review_repair is None and merged_length_issue:
+                        # 已合并替换文字但仍超出篇幅时，沿根模型的新候选核算，不再嵌套上次补丁。
+                        review_repair = _review_field_repair(exc, output_model, agent_role, user_prompt)
+                    if review_repair is None:
+                        review_repair = _review_field_repair(exc, request_model, agent_role,
+                            field_repair.prompt if field_repair else user_prompt,
+                            sparse=self.settings.prompt_cache_layout_version >= 19,
+                            compact_instructions=self.settings.prompt_cache_layout_version >= 20)
                 if (field_repair is not None and retry_kind != "transport" and review_repair is None
                         and not (isinstance(exc, json.JSONDecodeError) and response_complete)):
                     break  # 未闭合或不能定位坏字段时不重放已返回内容。
@@ -1964,12 +2066,12 @@ class DeepSeekProvider:
                     repair = (_draft_field_repair(exc, output_model, agent_role) if response_complete else None) if draft_missing else review_repair
                     if repair is None or not can_retry:
                         break
-                    if field_repair is not None:
+                    if field_repair is not None and repair.output_model is not PlanningBodyExpansion and not merged_length_issue:
                         repair.merge_parent = (field_repair, request_model)
                     field_repair = repair
                     repair_messages = [{"role": "system", "content": repair.system},
                                        {"role": "user", "content": repair.prompt}]
-                    if review_repair and self.settings.is_deepseek and self.settings.prompt_cache_layout_version >= 19:
+                    if review_repair and self.settings.is_deepseek and self.settings.prompt_cache_layout_version >= 19 and not merged_length_issue:
                         repair_messages, repair_diagnostic = _review_repair_messages(
                             self.settings, payload, content, repair, user_prompt, agent_role)
                         recovery_events.append({"kind": "repair_context_choice", **repair_diagnostic})
@@ -1977,13 +2079,16 @@ class DeepSeekProvider:
                     if not thinking and (self.settings.is_mimo or self.settings.is_deepseek):
                         payload["thinking"] = {"type": "disabled"}
                         payload.pop("reasoning_effort", None)
-                    strategy = ("保留原正文，原Writer只补缺失元信息" if draft_missing else "保留原审核报告，原责任角色只补正缺失或无效字段")
+                    strategy = ("保留规划候选，原 Writer 只补充缺少的段落" if request_model is PlanningBodyExpansion or repair.output_model is PlanningBodyExpansion
+                                else "原句位置已核对，写作角色只调整替换段落的篇幅" if agent_role == "writer" and any(path[-1] == "replacement" for path in repair.paths)
+                                else "保留原正文，原Writer只补缺失元信息" if draft_missing else "保留原审核报告，原责任角色只补正缺失或无效字段")
                     recovery_events.append({"attempt": attempt + 1, "kind": "missing_fields",
                         "error_type": "ValidationError", "strategy": strategy,
                         "fields": [list(path) for path in repair.paths], "usage_unknown": False})
                     if runtime:
                         runtime.publish({"type": "model.recovering", "role": agent_role,
-                            "summary": ("输出校验发现缺项，原Writer正在定向补齐；已有正文保持原样。" if draft_missing else
+                            "summary": (strategy if agent_role == "writer" and not draft_missing else
+                                "输出校验发现缺项，原Writer正在定向补齐；已有正文保持原样。" if draft_missing else
                                 "已有审核报告保留，原责任角色只补正缺失或无效的内容；正文保持原样。"),
                             "metadata": {"kind": "missing_fields", "attempt": attempt + 2,
                                          "validation_errors": validation_errors}})
@@ -2233,7 +2338,11 @@ class AnthropicProvider:
             accounting = ModelAttempt(self.settings, request_id=request_id,
                 model=str(payload["model"]), role=agent_role or "unspecified",
                 prompt_family=f"anthropic:{payload['model']}:{agent_role or 'unknown'}:{request_model.__name__}",
-                diagnostic={**wait_policy, **input_budget, **({"logical_input_hash": content_hash(json.dumps(logical, ensure_ascii=False))} if session_context is not None else {}), "stage": request_model.__name__, "system_contract_hash": content_hash(payload["system"]),
+                diagnostic={**wait_policy, **input_budget,
+                            **(session_context.usage_fields() if session_context is not None
+                               and payload["messages"] == session_context.messages[1:] else {}),
+                            **({"logical_input_hash": content_hash(json.dumps(logical, ensure_ascii=False))} if session_context is not None else {}),
+                            "stage": request_model.__name__, "system_contract_hash": content_hash(payload["system"]),
                             "cache_policy": self.settings.prompt_cache_policy,
                             "output_policy": "provider_required_model_limit", "request_output_limit": required_output,
                             "output_policy_source": runtime.output_policy_source if runtime else "current_application_policy",
@@ -2430,10 +2539,41 @@ def _prune_extra_json_fields(value: Any, schema: dict[str, Any], root: dict[str,
     return value
 
 
+def _without_trailing_commas(text: str) -> str:
+    """仅处理完整对象中紧挨闭括号的多余分隔符。保留字符串内的逗号、转义和正文。"""
+    if not text.startswith("{") or not text.endswith("}"):
+        return text
+    quoted = escaped = False
+    start, parts = 0, []
+    for index, char in enumerate(text):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char == ",":
+            end = index + 1
+            while end < len(text) and text[end] in " \t\r\n":
+                end += 1
+            if end < len(text) and text[end] in "}]":
+                # 不补写缺失元素，也不把只有逗号的空容器修成有效数据。
+                previous = index - 1
+                while previous >= 0 and text[previous] in " \t\r\n":
+                    previous -= 1
+                if previous >= 0 and text[previous] not in "{[,:":
+                    parts.append(text[start:index])
+                    start = index + 1
+    return "".join([*parts, text[start:]]) if parts and not quoted else text
+
+
 def _model_from_json_content(content: str, output_model: type[T]) -> T:
     """容忍代码围栏或 JSON 前后的少量说明，但最终仍执行严格 Schema 校验。"""
 
-    cleaned = strip_json_fence(content).strip()
+    cleaned = strip_json_fence(content.strip().removeprefix("\ufeff")).strip()
     candidates: list[Any] = []
     try:
         candidates.append(json.loads(cleaned, strict=False))
@@ -2467,7 +2607,23 @@ def _model_from_json_content(content: str, output_model: type[T]) -> T:
                     if isinstance(value, dict):
                         candidates.append(value)
         if not candidates:
-            raise direct_error
+            # 仅在原解析路径全部失败时尝试无损修复。拒绝截断、歧义键和额外说明，
+            # 仍须通过本次 Pydantic 合同及引擎的证据/版本检查。
+            repaired = _without_trailing_commas(cleaned)
+            if repaired == cleaned:
+                raise direct_error
+
+            def unique_fields(pairs):
+                """修复不能在重名字段间替作者选择一个值。"""
+                fields = dict(pairs)
+                if len(fields) != len(pairs):
+                    raise ValueError("重复字段")
+                return fields
+
+            try:
+                candidates.append(json.loads(repaired, object_pairs_hook=unique_fields))
+            except ValueError:
+                raise direct_error from None
 
     last_validation: ValidationError | None = None
     for candidate in candidates:

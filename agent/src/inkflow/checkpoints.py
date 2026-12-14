@@ -24,6 +24,9 @@ _MANAGED_DIRS = ("chapters", "reviews")
 class CheckpointService:
     """Consistent SQLite + managed Markdown snapshots with branch-preserving restore."""
 
+    # 对话撤回共用恢复日志及安全点，但快照与手动检查点分开保管。
+    turn_conversation: str | None = None
+
     def __init__(self, project: InkFlowProject):
         self.project = project
         self.root = (project.internal / "checkpoints").resolve()
@@ -223,6 +226,7 @@ class CheckpointService:
         return chapter_no
 
     def preview_restore(self, checkpoint_id: str) -> dict[str, Any]:
+        """校验快照与当前受管文件，区分恢复、替换和需要移入回收区的新增内容。"""
         manifest = self._load_manifest(checkpoint_id, validate=True)
         current_records = {
             relative: {"sha256": content_hash(path.read_bytes()), "size": path.stat().st_size}
@@ -264,7 +268,8 @@ class CheckpointService:
         }
         fingerprint = content_hash(json_dumps(fingerprint_payload, indent=None))
         confirmation_token = content_hash(f"restore:{checkpoint_id}:{fingerprint}")[:24]
-        isolated_chapter = self._isolated_acceptance_chapter(database_path, manifest)
+        # 按对话撤回必须一并还原新增文件和设定，不走只撤销单次验收的优化路径。
+        isolated_chapter = None if self.turn_conversation else self._isolated_acceptance_chapter(database_path, manifest)
         if isolated_chapter is not None:
             final = f"chapters/chapter_{isolated_chapter:05d}.md"
             draft = f"chapters/chapter_{isolated_chapter:05d}.draft.md"
@@ -406,6 +411,7 @@ class CheckpointService:
         *,
         allow_pending_journal: bool = False,
     ) -> dict[str, Any]:
+        """重新核对影响范围，先建安全点并写入恢复日志，再按快照还原创作内容。"""
         preview = self.preview_restore(checkpoint_id)
         if confirmation_token != preview["confirmation_token"]:
             raise ValidationGateError("确认码无效或当前项目在预览后已变化；请重新预览回退影响。")
@@ -438,11 +444,16 @@ class CheckpointService:
                     "checkpoint_id": checkpoint_id,
                     "safety_checkpoint_id": safety["checkpoint_id"],
                     "trash_dir": str(trash_dir),
+                    "turn_conversation": self.turn_conversation,
                     "started_at": utc_now(),
                 },
             )
 
+            # 对话快照只移动受影响文件，避免无关章节整批改时间戳或重复占用回收区。
+            changed = set(preview["impact"]["overwrite"] + preview["impact"]["remove_to_recoverable_trash"])
             for source, relative in self._managed_files():
+                if self.turn_conversation and relative not in changed:
+                    continue
                 destination = trash_dir / "files" / Path(relative)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(source), str(destination))
@@ -458,8 +469,12 @@ class CheckpointService:
                 if not source.is_relative_to(files_root):
                     raise ProjectError("检查点投影路径越界。")
                 target = (self.project.root / Path(relative)).resolve()
-                if not target.is_relative_to(self.project.root) or target.is_relative_to(self.project.internal):
+                if not target.is_relative_to(self.project.root) or (
+                    target.is_relative_to(self.project.internal) and not self.turn_conversation
+                ):
                     raise ProjectError("恢复目标路径越界。")
+                if self.turn_conversation and target.is_file() and content_hash(target.read_bytes()) == record["sha256"]:
+                    continue
                 atomic_write_bytes(target, source.read_bytes())
 
             # Older acceptance checkpoints can contain canonical SQLite prose
@@ -536,6 +551,8 @@ class CheckpointService:
         journal = self._read_json(self.journal_path, None)
         if not isinstance(journal, dict) or not journal:
             return None
+        if journal.get("turn_conversation") and not self.turn_conversation:
+            return TurnCheckpoints(self.project, journal["turn_conversation"]).pending_recovery()
         safety_id = str(journal.get("safety_checkpoint_id") or "")
         return {
             "failed_checkpoint_id": str(journal.get("checkpoint_id") or ""),
@@ -552,6 +569,8 @@ class CheckpointService:
         journal = self._read_json(self.journal_path, None)
         if not isinstance(journal, dict) or not journal:
             raise ValidationGateError("当前没有未完成的回退需要恢复。")
+        if journal.get("turn_conversation") and not self.turn_conversation:
+            return TurnCheckpoints(self.project, journal["turn_conversation"]).recover_interrupted()
         safety_id = str(journal.get("safety_checkpoint_id") or "")
         if not safety_id or not _CHECKPOINT_ID.fullmatch(safety_id):
             raise ProjectError("恢复日志缺少可用的安全检查点，无法自动回到中断前的状态。")
@@ -732,3 +751,299 @@ class CheckpointService:
             "status": manifest["status"],
             "state_hash": manifest["state_hash"],
         }
+
+
+
+class TurnCheckpoints(CheckpointService):
+    """按当前对话的连续请求保留三个模型执行前快照。恢复复用项目检查点的预览、回收和中断保护。"""
+
+    _tables = ("chapters", "plans", "reviews", "facts", "plot_threads", "memory_patches",
+               "provisional_memory_patches", "metadata", "bible_entries")
+    _extra_files = ("OUTLINE.md", "STORY_DETAIL.md", "RECENT_PLAN.md")
+    _folders = ("planning", "batches", ".inkflow/batches")
+    _limit = 3
+
+    def __init__(self, project: InkFlowProject, conversation: str):
+        """隔离手动检查点与短期快照，共用项目恢复日志，防止两个恢复相互覆盖。"""
+        from .conversation_scope import conversation_id
+        super().__init__(project)
+        self.turn_conversation = conversation_id(conversation)
+        self.dialogue = "DIALOGUE.md" if conversation == "main" else f".inkflow/conversations/{self.turn_conversation}.md"
+        self.root = self.root / "turns"
+        if self.root.resolve() != self.root or self.root.parent.resolve() != project.internal / "checkpoints":
+            raise ProjectError("对话快照目录不能是外部链接。")
+        self.root.mkdir(exist_ok=True)
+        self.current_path = self.root / "current.json"
+        self.history_path = self.root / "history.jsonl"
+        self.index_path = self.root / "recent.json"
+
+    def _validate_managed_relative(self, relative: str) -> str:
+        """内部只允许当前聊天文件和批次清单，不能用清单路径写入运行审计、其他对话或程序文件。"""
+        path = Path(relative)
+        if (not relative or path.is_absolute() or ".." in path.parts or ":" in relative
+                or path.as_posix() != relative or "\\" in relative):
+            raise ProjectError("对话撤回包含非法路径。")
+        if relative not in (*self._extra_files, self.dialogue):
+            if relative.startswith("planning/"):
+                if path.suffix not in {".md", ".json", ".txt"}:
+                    raise ProjectError("规划文件类型不受支持。")
+            elif not re.fullmatch(r"(?:\.inkflow/batches/batch-[\w-]+\.json|batches/batch-[\w-]+\.md)", relative):
+                super()._validate_managed_relative(relative)
+        target = self.project.root / path
+        if target.resolve() != target or target.is_symlink():
+            raise ProjectError("撤回不能跨越链接或目录联接。")
+        return relative
+
+    def _managed_files(self) -> list[tuple[Path, str]]:
+        """只扫描创作文件，不遍历项目根目录的外部资料、安装目录或运行日志。"""
+        paths = [self.project.root / name for name in (*_TOP_LEVEL_FILES, *self._extra_files, self.dialogue)]
+        for folder in (*_MANAGED_DIRS, *self._folders):
+            base = self.project.root / folder
+            if base.resolve() != base:
+                raise ProjectError("创作目录包含链接，不能安全撤回。")
+            for parent, dirs, files in os.walk(base):
+                if any((Path(parent) / name).resolve() != Path(parent) / name for name in dirs):
+                    raise ProjectError("创作子目录包含链接，不能安全撤回。")
+                for name in files:
+                    path = Path(parent) / name
+                    if folder == "planning" and path.suffix not in {".md", ".json", ".txt"}:
+                        continue
+                    if folder.endswith("batches") and not name.startswith("batch-"):
+                        continue
+                    paths.append(path)
+        return [(p, self._validate_managed_relative(p.relative_to(self.project.root).as_posix()))
+                for p in sorted(paths) if p.is_file()]
+
+    def _store(self) -> sqlite3.Connection:
+        """同一连接读取书稿与设定库。只改创作数据，任务账本、预算、配置、审计与手动历史不回滚。"""
+        studio_path = self.project.internal / "studio.db"
+        if any(path.resolve() != path or not path.is_file() for path in (self.project.db.path, studio_path)):
+            raise ProjectError("项目数据库不可用或指向外部位置。")
+        connection = sqlite3.connect(self.project.db.path.as_uri(), uri=True)
+        try:
+            connection.execute("ATTACH DATABASE ? AS studio", (studio_path.as_uri() + "?mode=rw",))
+            return connection
+        except Exception:
+            connection.close()
+            raise
+
+    def _selection(self, table: str) -> tuple[str, tuple]:
+        """仅恢复写作状态及本会话的待答，排除模型用量、重试计数、偏好和其他会话。"""
+        if table != "metadata":
+            return "", ()
+        prefix = "" if self.turn_conversation == "main" else f"conversation:{self.turn_conversation}:"
+        keys = ["book_brief", "manual_document_hashes", "manual_edit_jobs", "pending_planning_publication",
+                *(prefix + key for key in ("pending_creation_task", "pending_terminal_question",
+                  "pending_terminal_user_updates", "next_step_suggestions", "dialogue_turns_since_save"))]
+        families = ("pending_work:", "task-goal:", "continue_planning:", "preparation_settings:",
+                    "plan_revision:", "chapter_revision:", "pending_chapter:")
+        return (" WHERE key IN (" + ",".join("?" for _ in keys) + ") OR " +
+                " OR ".join("key GLOB ?" for _ in families), (*keys, *(key + "*" for key in families)))
+
+    def _backup_database(self, destination: Path) -> None:
+        """快照只复制创作表，不复制向量索引、模型日志等高频或大体积数据。"""
+        with closing(self._store()) as db, db:
+            db.execute("ATTACH DATABASE ? AS saved", (str(destination),))
+            db.execute("BEGIN")
+            for table in self._tables:
+                where, values = self._selection(table)
+                origin = "studio" if table == "bible_entries" else "main"
+                db.execute(f"CREATE TABLE saved.{table} AS SELECT * FROM {origin}.{table}{where}", values)
+
+    def _restore_database(self, source_path: Path, trash_dir: Path) -> None:
+        """按已校验的同构表事务恢复，保留源任务及调用账本，清除可能还记着已撤回内容的工作缓存。"""
+        with closing(self._store()) as db, db:
+            db.execute("ATTACH DATABASE ? AS saved", (source_path.as_uri() + "?mode=ro",))
+            db.execute("BEGIN")
+            for table in self._tables:
+                where, values = self._selection(table)
+                origin = "studio" if table == "bible_entries" else "main"
+                fields = [row[1] for row in db.execute(f"PRAGMA {origin}.table_info({table})")]
+                if fields != [row[1] for row in db.execute(f"PRAGMA saved.table_info({table})")]:
+                    raise ValidationGateError("项目数据格式已变化，不能套用旧的对话快照。")
+                db.execute(f"DELETE FROM {origin}.{table}{where}", values)
+                db.execute(f"INSERT INTO {origin}.{table} SELECT * FROM saved.{table}{where}", values)
+        cache = self.project.internal / "session-context.sqlite"
+        if cache.is_file() and cache.resolve() == cache:
+            with closing(sqlite3.connect(cache)) as context, context:
+                if context.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_sessions'").fetchone():
+                    # 保留事件序列，不重置版本号，否则下一次提交会撞上已存在的审计主键。
+                    context.execute("UPDATE context_sessions SET revision=revision+1,state_json='{}'")
+                    if context.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_inputs'").fetchone():
+                        context.execute("UPDATE context_inputs SET state_json='{}'")
+
+    def _fingerprint(self) -> str:
+        """按实际创作内容比较相邻轮次，数据库时间戳、账本增长不影响无关章节的回退。"""
+        import hashlib
+        digest = hashlib.sha256()
+        with closing(self._store()) as db:
+            db.execute("BEGIN")
+            for table in self._tables:
+                where, values = self._selection(table)
+                origin = "studio" if table == "bible_entries" else "main"
+                digest.update(table.encode())
+                for row in db.execute(f"SELECT * FROM {origin}.{table}{where} ORDER BY 1,2", values):
+                    digest.update(repr(row).encode("utf-8"))
+        for path, relative in self._managed_files():
+            digest.update(relative.encode("utf-8"))
+            digest.update(bytes.fromhex(content_hash(path.read_bytes())))
+        return digest.hexdigest()
+
+    def _guard(self, run_id: str = "") -> int:
+        """多窗口共用小说。写入重叠、人工保存或半发布时不允许跨越该边界。"""
+        if self.journal_path.exists() or (self.project.root / "planning/publication-recovery.json").exists():
+            raise ValidationGateError("请先完成上次恢复或规划发布。")
+        with closing(self._store()) as db:
+            if db.execute("SELECT 1 FROM studio.task_runs WHERE status IN ('running','queued') AND run_id<>? "
+                          "AND method NOT IN ('knowledge.maintain','provider.test','prompt.optimize','project.ideate') LIMIT 1",
+                          (run_id,)).fetchone():
+                raise ValidationGateError("还有任务正在处理这本书，暂时不能撤回。")
+            return db.execute("SELECT COALESCE(MAX(rowid),0) FROM studio.document_versions").fetchone()[0]
+
+    def _index(self) -> dict:
+        """索引按项目和聊天绑定；不从任务时间推测旧消息对应哪个快照。"""
+        index = self._read_json(self.index_path, {})
+        if (not isinstance(index, dict) or index.get("project") != self.project.project_id
+                or index.get("conversation") != self.turn_conversation):
+            return {}
+        return index
+
+    def _write_index(self, records: list[dict], **extra: Any) -> None:
+        """先原子替换可用记录，再清理过期自动副本，不动手动检查点、回收区或中断保护。"""
+        atomic_write_json(self.index_path, {"project": self.project.project_id,
+            "conversation": self.turn_conversation, "records": records[-self._limit:], **extra})
+        if self.journal_path.exists():
+            return
+        keep = {entry["checkpoint_id"] for entry in records[-self._limit:]}
+        for directory in self.root.iterdir():
+            if (directory.name in keep or not _CHECKPOINT_ID.fullmatch(directory.name)
+                    or directory.resolve() != directory or directory.parent != self.root):
+                continue
+            manifest = self._read_json(directory / "manifest.json", {})
+            if not isinstance(manifest, dict) or manifest.get("checkpoint_id") != directory.name:
+                continue
+            if manifest.get("reason") == "before_turn" or str(manifest.get("reason", "")).startswith("pre_restore:"):
+                # 仅删除程序在这份快照中登记的副本。未知文件或链接一律留在原处。
+                try:
+                    files = directory / "files"
+                    for record in manifest["files"]:
+                        target = files / record["path"]
+                        if target.resolve() != target or not target.is_relative_to(files):
+                            raise ProjectError("快照清理路径无效。")
+                        target.unlink(missing_ok=True)
+                    for parent, _, _ in os.walk(files, topdown=False):
+                        Path(parent).rmdir()
+                    (directory / "inkflow.db").unlink(missing_ok=True)
+                    (directory / "manifest.json").unlink()
+                    directory.rmdir()
+                except (OSError, ProjectError, KeyError, TypeError):
+                    continue
+
+    def begin_turn(self, run_id: str) -> dict:
+        """在模型执行前留下独立快照，不推进手动检查点分支。"""
+        version = self._guard(run_id)
+        with closing(self._store()) as db:
+            task_seq = db.execute("SELECT MAX(rowid) FROM studio.task_runs").fetchone()[0] or 0
+        index = self._index()
+        records = index.get("records", [])
+        before = self._fingerprint()
+        if records and (records[-1].get("after") != before or records[-1].get("version") != version):
+            records = []
+        checkpoint = self.create(label="对话执行前", reason="before_turn", advance=False)
+        entry = {"run_id": run_id, "checkpoint_id": checkpoint["checkpoint_id"], "task_seq": task_seq,
+                 "state_hash": checkpoint["state_hash"], "before": before, "version": version}
+        self._write_index([*records, entry], pending=run_id)
+        return entry
+
+    def end_turn(self, entry: dict) -> None:
+        """只发布本轮确实落盘的对话。并发改稿或其他任务接管时整段隔离。"""
+        index = self._index()
+        records = index.get("records", [])
+        if not records or records[-1] != entry or index.get("pending") != entry["run_id"]:
+            return
+        # 另一条并行创作即使先结束，也不能被合并成这一轮的可撤回成果。
+        with closing(self._store()) as db:
+            concurrent = db.execute(
+                "SELECT 1 FROM studio.task_runs WHERE rowid>? AND method IN "
+                "('conversation.send','workflow.run','document.revise_selection','manual_edits.review','memory.attachments') "
+                "AND COALESCE(json_extract(params_json,'$.running_run_id'),'')<>? LIMIT 1",
+                (entry["task_seq"], entry["run_id"])).fetchone()
+        if concurrent or entry["version"] != self._guard(entry["run_id"]):
+            self._write_index([])
+            return
+        after = self._fingerprint()
+        if after == entry["before"]:
+            self._write_index(records[:-1])
+            return
+        records[-1]["after"] = after
+        self._write_index(records)
+
+    @staticmethod
+    def withdrawn_runs(project: InkFlowProject) -> set[str]:
+        """审计保留的旧任务不能复活为当前对话消息。"""
+        path = project.internal / "checkpoints" / "turns" / "withdrawn.json"
+        return set(CheckpointService._read_json(path, []))
+
+    def available(self) -> list[str]:
+        """只公开当前会话可连续撤销的后缀，任何过期或缺失的记录都不展示。"""
+        index = self._index()
+        if index.get("pending") or self.journal_path.exists():
+            return []
+        result = []
+        expected = None
+        for entry in reversed(index.get("records", [])[-self._limit:]):
+            if expected and entry.get("after") != expected:
+                break
+            identity = entry["checkpoint_id"]
+            directory = self.root / identity
+            if (not _CHECKPOINT_ID.fullmatch(identity) or directory.resolve() != directory
+                    or not (directory / "manifest.json").is_file() or not (directory / "inkflow.db").is_file()):
+                break
+            result.append(entry["run_id"])
+            expected = entry["before"]
+        return result
+
+    def visible_turns(self) -> list[str]:
+        """仅在窗口空闲时读取，手动保存或切换版本后不再显示已失效的按钮。"""
+        runs = self.available()
+        if not runs:
+            return []
+        latest = self._index()["records"][-1]
+        if self._guard() != latest["version"] or self._fingerprint() != latest["after"]:
+            return []
+        return runs
+
+    def undo(self, run_id: str, token: str | None = None) -> dict:
+        """预览或确认撤回选中轮及其后全部轮次，重新检查目标清单和实时项目版本。"""
+        entries = self._index().get("records", [])
+        available = self.visible_turns()
+        if run_id not in available:
+            raise ValidationGateError("撤回记录已过期或书稿、设定已变化。已保留当前工作，请重新查看。")
+        pos = len(entries) - 1 - available.index(run_id)
+        entry = entries[pos]
+        identity = entry["checkpoint_id"]
+        manifest = self._load_manifest(identity)
+        state_hash = manifest.pop("state_hash", None)
+        if (manifest.get("reason") != "before_turn" or state_hash != entry["state_hash"]
+                or content_hash(json_dumps(manifest, indent=None)) != state_hash):
+            raise ProjectError("撤回快照与原任务不一致，请保留当前项目。")
+        preview = self.preview_restore(identity)
+        binding = content_hash(json_dumps([self.project.project_id, self.turn_conversation, entries,
+                                          preview["confirmation_token"]], indent=None))
+        if token is None:
+            with closing(self._store()) as db:
+                db.execute("ATTACH DATABASE ? AS saved", ((self.root / identity / "inkflow.db").as_uri() + "?mode=ro",))
+                settings = db.execute("SELECT COUNT(*) FROM (SELECT * FROM studio.bible_entries EXCEPT SELECT * FROM saved.bible_entries)").fetchone()[0]
+                restored = db.execute("SELECT COUNT(*) FROM (SELECT * FROM saved.bible_entries EXCEPT SELECT * FROM studio.bible_entries)").fetchone()[0]
+            return {"turns": len(entries) - pos, "impact": preview["impact"], "confirmation_token": binding,
+                    "settings_changed": settings, "settings_restored": restored,
+                    "accepted_before": preview["current_status"]["chapters"].get("accepted", 0),
+                    "accepted_after": preview["target_status"]["chapters"].get("accepted", 0)}
+        if not token or token != binding:
+            raise ValidationGateError("撤回范围已经变化，请重新预览。")
+        result = self.restore(identity, preview["confirmation_token"])
+        withdrawn = self.withdrawn_runs(self.project) | {e["run_id"] for e in entries[pos:]}
+        atomic_write_json(self.root / "withdrawn.json", sorted(withdrawn))
+        self._write_index(entries[:pos] if self._fingerprint() == entry["before"] else [])
+        self.current_path.unlink(missing_ok=True)
+        return {"status": "restored", "turns": len(entries) - pos, "warnings": result.get("projection_warnings", [])}

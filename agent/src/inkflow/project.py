@@ -17,7 +17,8 @@ from .project_lock import project_write_lock_sync
 from .render import render_state
 from .review_verifier import legacy_accepted_conflict
 from .schemas import BookBrief, TerminalIntent
-from .utils import atomic_write_json, atomic_write_text, content_hash, safe_filename, source_display_name, utc_now
+from .utils import (atomic_write_json, atomic_write_text, content_hash, safe_filename, source_display_name,
+                    same_review_version, same_acceptance_version, utc_now)
 
 
 class InkFlowProject:
@@ -83,9 +84,11 @@ class InkFlowProject:
             rows = connection.execute(
                 "SELECT value_json FROM metadata WHERE key LIKE 'pending_work:%' ORDER BY updated_at DESC"
             ).fetchall()
+            jobs_row = connection.execute("SELECT value_json FROM metadata WHERE key='manual_edit_jobs'").fetchone()
+            revisions = connection.execute("SELECT key,value_json FROM metadata WHERE key LIKE 'pending_plan_revision:%'").fetchall()
         items = [json.loads(row["value_json"]) for row in rows]
         native: list[dict[str, Any]] = []
-        jobs = self.db.get_metadata("manual_edit_jobs", {})
+        jobs = json.loads(jobs_row["value_json"]) if jobs_row else {}
         if isinstance(jobs, dict):
             for job in jobs.values():
                 if job.get("status") in {"pending", "reviewing", "awaiting_confirmation", "needs_evidence", "failed", "interrupted", "cancelled", "revision_requested", "paused"}:
@@ -95,8 +98,7 @@ class InkFlowProject:
                         "next_action": "按候选原快照与来源续核；需要创作选择时先询问，不直接覆盖已接受正文。",
                         "source": {**{key: job.get(key) for key in ("job_id", "relative_path", "current_hash", "attempts", "task_id", "model_sent_attempts", "model_attempt_limit", "model_usage_unknown")},
                             "display_name": source_display_name(self, str(job.get("relative_path") or ""))}})
-        with self.db.connect() as connection:
-            revisions = connection.execute("SELECT key,value_json FROM metadata WHERE key LIKE 'pending_plan_revision:%'").fetchall()
+        revision_owners = {}
         for row in revisions:
             revision = json.loads(row["value_json"])
             if revision.get("status") in {"needs_writer", "awaiting_review"}:
@@ -111,6 +113,7 @@ class InkFlowProject:
                         operation_instruction=revision.get("instruction") or "按当前章节卡修订并复审；保留其他章节和已接受正文。",
                         forbidden_actions=["accept"]).model_dump(mode="json"),
                     "source": revision})
+                revision_owners[number] = native[-1]
         native_ids = {item["id"] for item in native}
         items = [item for item in items if item["kind"] not in {"manual_edit", "plan_revision"}
                  or item["id"] in native_ids]
@@ -121,7 +124,12 @@ class InkFlowProject:
             items.append({**decision, **item, **({"status": decision["status"]} if decision.get("status") in {"deferred", "rejected"} else {})})
         workflows = {item["source"]["task_id"]: item for item in items if item["kind"] == "workflow"
                      and item.get("source", {}).get("task_id") and item.get("status") not in {"completed", "superseded", "rejected"}}
+        # 下列索引仅供这一轮待办展示。点击时重新读任务快照、授权、正文及审查回执。
+        accepted_numbers = None
+        chapter_rows, latest_reviews, blocked_tasks = {}, {}, {}
         for item in items:
+            if item["status"] in {"completed", "superseded"} or (item["status"] == "rejected" and not include_rejected):
+                continue
             parent = workflows.get(item.get("source", {}).get("task_id"))
             if parent and parent["id"] != item["id"]:
                 item["parent_id"] = parent["id"]
@@ -142,12 +150,13 @@ class InkFlowProject:
                 if intent.get("action") in {"accept", "review_accept", "write_review_accept", "revise_review_accept", "continue_run", "batch_accept", "batch_draft_accept"}:
                     if span is not None:
                         first, last = span
-                        remaining = [number for number in range(first, last + 1)
-                            if not (chapter := self.db.get_chapter(number)) or chapter["status"] != "accepted"]
-                        if remaining and remaining[0] != first:
-                            item["remaining_chapter_no"] = remaining[0]
-                            item["completed_through"] = remaining[0] - 1
-                            item["next_action"] = f"第 {first}～{remaining[0] - 1} 章已入正史；原任务只剩第 {remaining[0]}～{last} 章。核对原快照与当前断点后续接，不重放已完成章节。"
+                        if accepted_numbers is None:
+                            accepted_numbers = set(self.db.chapter_numbers_by_status("accepted"))
+                        remaining = next((number for number in range(first, last + 1) if number not in accepted_numbers), None)
+                        if remaining is not None and remaining != first:
+                            item["remaining_chapter_no"] = remaining
+                            item["completed_through"] = remaining - 1
+                            item["next_action"] = f"第 {first}～{remaining - 1} 章已入正史；原任务只剩第 {remaining}～{last} 章。核对原快照与当前断点后续接，不重放已完成章节。"
                 owner = next((work for work in native if work["kind"] == "plan_revision"
                     and (intent.get("pending_work_id") == work["id"] or (
                         intent.get("action") == "review" and not intent.get("end_chapter_no")
@@ -163,16 +172,18 @@ class InkFlowProject:
                 handling = "manual" if item["status"] in {"pending", "failed", "interrupted", "cancelled", "deferred"} and not exhausted and not item["source"].get("model_usage_unknown") else "decision"
             elif item["kind"] in {"review_gate", "review_evidence", "chapter_gate"} and item.get("chapter_no"):
                 number = int(item["chapter_no"])
-                chapter = self.db.get_chapter(number)
+                if number not in chapter_rows:
+                    chapter_rows[number] = self.db.get_chapter(number)
+                chapter = chapter_rows[number]
                 handling = "review" if chapter and chapter["status"] == "draft" else "blocked"
-                revision = self.db.get_metadata(f"pending_plan_revision:{number}", {})
-                if revision.get("status") in {"needs_writer", "awaiting_review"}:
+                if number in revision_owners:
                     handling = "blocked"
                     item["next_action"] = "此诊断由同章的规划复审事项接管；从该事项续接，不另发整章审查。"
-                    owner = next((work for work in native if work["kind"] == "plan_revision" and work["chapter_no"] == number), None)
-                    if owner:
-                        item["parent_id"] = owner["id"]
-                elif chapter and (review := self.db.latest_review_record(number)):
+                    item["parent_id"] = revision_owners[number]["id"]
+                elif chapter:
+                    if number not in latest_reviews:
+                        latest_reviews[number] = self.db.latest_review_record(number)
+                if number not in revision_owners and (review := latest_reviews.get(number)):
                     # 同版审查缺口是创作任务的断点，不另算一份工作；范围重叠不唯一时保持独立。
                     source = item.get("source", {})
                     if not item.get("parent_id") and source.get("content_hash") == chapter["content_hash"] and source.get("version") == chapter["version"]:
@@ -183,7 +194,7 @@ class InkFlowProject:
                         if len(owners) == 1:
                             item["parent_id"] = owners[0]["id"]
                     report = review["report"]
-                    if (review["chapter_version"] == chapter["version"] and report.source_hash == chapter["content_hash"]
+                    if (same_review_version(chapter, review)
                             and report.verdict == "unknown" and report.evidence_recovery.get("attempted")):
                         handling = "blocked"
                         item["next_action"] = "同版已做有界补读；先修复报告列出的具体来源或输出条件，不从诊断卡重复整章审查。"
@@ -195,10 +206,12 @@ class InkFlowProject:
                 handling = "blocked"
             task_id = item.get("source", {}).get("task_id")
             if task_id and handling == "resume" and item["kind"] != "accept_finalization":
-                with self.db.connect() as connection:
-                    records = connection.execute("SELECT value_json FROM metadata WHERE key LIKE ?", (f"coordinator_recovery:{task_id}:%",)).fetchall()
-                if any(len(record.get("attempts", [])) >= record.get("attempt_limit", 3)
-                       for row in records if isinstance(record := json.loads(row["value_json"]), dict)):
+                if task_id not in blocked_tasks:
+                    with self.db.connect() as connection:
+                        records = connection.execute("SELECT value_json FROM metadata WHERE key LIKE ?", (f"coordinator_recovery:{task_id}:%",)).fetchall()
+                    blocked_tasks[task_id] = any(len(record.get("attempts", [])) >= record.get("attempt_limit", 3)
+                        for row in records if isinstance(record := json.loads(row["value_json"]), dict))
+                if blocked_tasks[task_id]:
                     handling = "blocked"
             item["handling"] = "deferred" if item["status"] == "deferred" else handling
             item["can_process"] = item["status"] != "rejected" and handling in {"resume", "local", "manual", "review"}
@@ -262,6 +275,46 @@ class InkFlowProject:
             "content_hash": chapter["content_hash"], "review_id": receipt.get("review_id"),
             "post_commit": dict(progress), "projection_status": "synced"}
 
+    def _pending_preparation(self, item: dict[str, Any]) -> list[str]:
+        """按原话还原写前安排。只投影本任务回执和当前章状态，旧任务没有回执时不猜测完成度。"""
+        if item.get("kind") != "workflow":
+            return []
+        from .coordinator import requested_preparation, WRITING_GOALS
+        intent = item.get("intent") or {}
+        action = intent.get("action")
+        if action not in WRITING_GOALS | {"redesign_story"}:
+            return []
+        parts = requested_preparation(str(intent.get("user_message") or ""))
+        if not parts:
+            return []
+        key = str(item.get("source", {}).get("task_id") or "")
+        lines = []
+        if "settings" in parts:
+            receipt = self.db.get_metadata("preparation_settings:" + key, {}) if key else {}
+            lines.append("基础设定 · " + ("已完成本次核对" if receipt.get("trace_id") else "尚无本次核对回执"))
+        if "planning" in parts:
+            receipt = self.db.get_metadata("continue_planning:" + key, {}) if key else {}
+            manifest = self.root / "planning/active-v2.json"
+            current = "待核对"
+            if not manifest.is_file():
+                current = "尚无生效的三层规划"
+            elif receipt.get("manifest_hash"):
+                try:
+                    current = ("已发布，仍需核对来源" if content_hash(manifest.read_text(encoding="utf-8")) ==
+                               receipt["manifest_hash"] else "正式版本已变化")
+                except OSError:
+                    current = "未能读取当前版本"
+            lines.append("全书大纲、卷细纲、近期安排 · " + current)
+        if action in WRITING_GOALS:
+            end = intent.get("end_chapter_no") or intent.get("chapter_no")
+            number = item.get("remaining_chapter_no") or intent.get("chapter_no") or self.db.latest_accepted_chapter_no() + 1
+            if type(end) is int and type(number) is int and 0 < number <= end:
+                chapter = self.db.get_chapter(number)
+                state = ({"accepted": "已接受", "draft": "已存草稿，未接受", "discarded": "旧稿已丢弃，待重新写作"}.get(
+                    (chapter or {}).get("status"), "状态待核对") if chapter else "尚无稿件")
+                lines.append(f"正文目标到第 {end} 章 · 第 {number} 章{state}")
+        return lines
+
     def pending_work_snapshot(self) -> dict[str, list[dict[str, Any]]]:
         """为界面分出当前事项、后台附件与拒绝历史；内部待办和恢复身份保持原样。"""
         current, maintenance, rejected = [], [], []
@@ -270,6 +323,10 @@ class InkFlowProject:
             if item.get("status") == "rejected":
                 rejected.append({**item, "display_scope": "history"})
                 continue
+            if preparation := self._pending_preparation(item):
+                item["preparation_progress"] = preparation
+                if item.get("status") == "paused":
+                    item["next_action"] = "已停止。继续原任务时，先核对缺少的写前成果，再检查已有草稿能否沿用。"
             proof = self._setting_attachment_maintenance(item)
             if proof is None:
                 current.append({**item, "display_scope": "current"})
@@ -326,10 +383,12 @@ class InkFlowProject:
                             source: dict[str, Any], intent: dict[str, Any] | None = None,
                             run_id: str = "", status: str = "pending",
                             chapter_no: int | None = None) -> dict[str, Any]:
+        """沿用原任务和来源身份合并同一待办，不用相似标题替换其他章节或对话。"""
         identity = content_hash(json.dumps([kind, source, reason if kind == "optimization" else ""],
                                           ensure_ascii=False, sort_keys=True))[:24]
         key = f"pending_work:{identity}"
         with project_write_lock_sync(self.root):
+            previous_work = None
             if kind == "workflow" and source.get("task_id"):
                 with self.db.connect() as connection:
                     rows = connection.execute("SELECT value_json FROM metadata WHERE key LIKE 'pending_work:%'").fetchall()
@@ -341,7 +400,7 @@ class InkFlowProject:
                     previous_work = max(matches, key=lambda value: (value.get("status") == "running", value.get("updated_at", "")))
                     identity = previous_work["id"]
                     key = f"pending_work:{identity}"
-            previous = self.db.get_metadata(key, {})
+            previous = previous_work if previous_work is not None else self.db.get_metadata(key, {})
             if kind == "workflow" and previous.get("status") in {"completed", "superseded", "rejected"}:
                 return previous
             item = {**previous, "id": identity, "kind": kind, "reason": reason,
@@ -400,11 +459,18 @@ class InkFlowProject:
         self._reconcile_completed_discussions(current_pass=current_pass)
         with self.db.connect() as connection:
             rows = connection.execute("SELECT value_json FROM metadata WHERE key LIKE 'pending_work:%'").fetchall()
-        active_tasks = {item.get("source", {}).get("task_id") for row in rows
-                        if (item := json.loads(row["value_json"])).get("kind") == "workflow"
-                        and item.get("status") not in {"completed", "superseded", "rejected"}}
-        finished_tasks = {item["source"].get("task_id"): item for row in rows
-                          if (item := json.loads(row["value_json"])).get("kind") == "workflow" and item.get("status") in {"completed", "superseded"} and item.get("source", {}).get("task_id")}
+        # 上面两步可能实际核销待办，必须使用刷新后的记录。每个工作流仅解码一次。
+        active_tasks, finished_tasks = set(), {}
+        for row in rows:
+            item = json.loads(row["value_json"])
+            if item.get("kind") != "workflow":
+                continue
+            task = item.get("source", {}).get("task_id")
+            if item.get("status") in {"completed", "superseded"}:
+                if task:
+                    finished_tasks[task] = item
+            elif item.get("status") != "rejected":
+                active_tasks.add(task)
         finished_tasks = {task: item for task, item in finished_tasks.items() if task not in active_tasks}
         for item in self.pending_work():
             if item["kind"] == "workflow" and item.get("intent", {}).get("pending_work_id"):
@@ -654,7 +720,7 @@ class InkFlowProject:
             rows = connection.execute("SELECT value_json FROM metadata WHERE key LIKE ?", (f"workflow_accept:%:{chapter_no}",)).fetchall()
         for row in rows:
             receipt = json.loads(row["value_json"])
-            if (receipt.get("version") == chapter["version"] and receipt.get("content_hash") == chapter["content_hash"]
+            if (same_acceptance_version(chapter, receipt)
                     and receipt.get("path") == chapter["path"]
                     and all(receipt.get("post_commit", {}).get(step) == "completed" for step in ("settings", "checkpoint"))):
                 return receipt

@@ -1,6 +1,7 @@
 """One role contract; legacy labels are consumed only when importing input."""
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Literal, cast
@@ -36,6 +37,27 @@ READ_ONLY_COLLABORATION_ACTIONS = frozenset({
     "chat", "discuss", "status", "help", "exit", "pending_work", "settings_update",
     "checkpoint_list", "checkpoint_create", "rollback_preview", "planning_history_view",
 })
+
+
+_EXPLICIT_MODE_PREFIX = re.compile(
+    r"^\s*请?\s*(?:开启|使用|切换到|切换回|按|用)\s*"
+    r"(日常协作|按需加强|全面协作|日常|审查加强|记忆加强|深度|特殊五角色|五角色)(?:模式)?(?=\s|[，,：:]|审|复|检|$)"
+)
+_SPOKEN_MODES = {
+    "日常协作": "everyday", "按需加强": "adaptive", "全面协作": "full_specialist",
+    "日常": "everyday",
+    "审查加强": "review_boost",
+    "记忆加强": "memory_boost",
+    "深度": "deep",
+    "特殊五角色": "full_specialist",
+    "五角色": "full_specialist",
+}
+
+
+def requested_collaboration_mode(message: str) -> str | None:
+    """桌面建任务和会话续接使用同一套显式前缀。旧别名仍由模式适配器转换。"""
+    match = _EXPLICIT_MODE_PREFIX.match(message)
+    return _SPOKEN_MODES[match.group(1)] if match else None
 
 
 def specialist_for_action(action: str) -> AgentRole:
@@ -77,6 +99,20 @@ def roles_for_mode(mode: str) -> tuple[AgentRole, ...]:
 def check_owners_for_mode(mode: str) -> dict[str, AgentRole]:
     """Return an independent copy of the mode's unique check ownership."""
     return dict(MODE_CHECK_OWNERS[new_task_mode(mode)])
+
+
+def primary_review_owner(owners: Mapping[str, str]) -> str:
+    """按既有职责合同确定主审；缺项应报错，不临时指派其他角色。"""
+    return owners.get("general") or owners["logic_continuity"]
+
+
+def coverage_passed(bundle: dict, mode: str, owners: Mapping[str, str]) -> bool:
+    """复用和正式提交共用职责核对；原快照适用性、正文和证据另行检查。"""
+    if bundle.get("mode") != mode or not bundle.get("snapshot_hash"):
+        return False
+    coverage = {item.get("check_id"): item for item in bundle.get("coverage", []) if isinstance(item, dict)}
+    return all(coverage.get(key, {}).get("owner") == role and coverage[key].get("status") == "passed"
+               for key, role in owners.items())
 
 
 def assessment_criteria_for_role(mode: str, role: str) -> tuple[str, ...]:

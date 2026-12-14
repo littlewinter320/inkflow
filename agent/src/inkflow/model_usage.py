@@ -24,6 +24,12 @@ from .errors import InkFlowError, ProviderError
 from .utils import utc_now
 
 
+# 账本与公开事件共用最小诊断白名单。仅保留动作、计数和估算，不持久化原文块或会话键。
+_CONTEXT_METRICS = {"session_context_" + key for key in (
+    "action_reason", "before_tokens", "estimated_input_tokens", "input_ceiling_tokens",
+    "compaction_threshold_tokens", "retained_turns", "removed_turns", "new_blocks", "reused_blocks")}
+
+
 def usage_ledger_path() -> Path:
     return user_settings_path().parent / "model-usage.sqlite"
 
@@ -91,6 +97,24 @@ def _count(value: Any) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
 
 
+def _cache_reported(row: Any) -> bool:
+    """只有已回报且内部一致的输入和命中数才进入分母。保留旧账本未知发送标记。"""
+    total, hit = _count(row["input_tokens"]), _count(row["cache_hit_tokens"])
+    return row["request_sent"] != 0 and total is not None and hit is not None and hit <= total
+
+
+def _cache_totals(rows: list) -> dict[str, Any]:
+    """近期、角色和请求结构共享统计口径，未发送和缺报分别保留。"""
+    attempted = [row for row in rows if row["request_sent"] != 0]
+    reported = [row for row in attempted if _cache_reported(row)]
+    total = sum(row["input_tokens"] for row in reported)
+    hit = sum(row["cache_hit_tokens"] for row in reported)
+    return {"calls": len(attempted), "not_sent_calls": len(rows) - len(attempted),
+            "reported_calls": len(reported), "unknown_calls": len(attempted) - len(reported),
+            "input_tokens": total, "hit_tokens": hit, "miss_tokens": total - hit,
+            "hit_rate": round(hit / total, 4) if total else None}
+
+
 def cache_endpoint(base_url: str) -> str | None:
     """Identify the request route without retaining URL credentials or queries."""
     try:
@@ -143,6 +167,9 @@ def normalized_usage(usage: dict[str, Any], *, anthropic: bool = False) -> dict[
         hit = _count(usage.get("cache_read_input_tokens", 0))
         write = _count(usage.get("cache_creation_input_tokens", 0))
         prompt = uncached + hit + write if None not in (uncached, hit, write) else None
+        # 保持原有输入总量口径，但服务未提供缓存读取数时，不能据此报告零命中。
+        if "cache_read_input_tokens" not in usage:
+            hit = None
     else:
         prompt = _count(usage.get("prompt_tokens"))
         if prompt is None:
@@ -299,7 +326,7 @@ class UsageLedger:
                     for key, value in (diagnostic or {}).items() if key in {
                 "system_contract_hash", "user_prefix_4096_hash", "reference_prefix_hash", "materials_hash", "input_prefix_16k_hashes", "input_characters", "quality_hash", "stage",
                 "cache_policy", "message_layout", "thinking", "reference_prefix_tokens", "cache_continuation", "logical_input_hash",
-                "session_context_status", "session_context_revision", "session_context_reused_blocks",
+                *_CONTEXT_METRICS, "session_context_status", "session_context_revision",
                 "session_context_patched_blocks",
                 "session_context_compaction_pending", "session_context_natural_boundary",
                 "session_context_emergency_compaction", "session_context_inactive_blocks", "session_context_handoff_records",
@@ -491,39 +518,15 @@ class UsageLedger:
                    ORDER BY started_at DESC,rowid DESC LIMIT ?""",
                 (novel_id, max(1, min(int(limit), 100))),
             ).fetchall()
-        reported = [row for row in rows if row["input_tokens"] is not None and row["cache_hit_tokens"] is not None]
-        hit = sum(min(int(row["input_tokens"]), max(0, int(row["cache_hit_tokens"]))) for row in reported)
-        total = sum(max(0, int(row["input_tokens"])) for row in reported)
-        by_role: dict[str, dict[str, Any]] = {}
-        for role in {str(row["role"]) for row in rows}:
-            role_rows = [row for row in rows if row["role"] == role]
-            role_reported = [row for row in role_rows if row["input_tokens"] is not None and row["cache_hit_tokens"] is not None]
-            role_total = sum(max(0, int(row["input_tokens"])) for row in role_reported)
-            role_hit = sum(min(int(row["input_tokens"]), max(0, int(row["cache_hit_tokens"]))) for row in role_reported)
-            by_role[role] = {"calls": len(role_rows), "reported_calls": len(role_reported),
-                             "unknown_calls": len(role_rows) - len(role_reported),
-                             "input_tokens": role_total, "hit_tokens": role_hit,
-                             "miss_tokens": max(0, role_total - role_hit),
-                             "hit_rate": round(role_hit / role_total, 4) if role_total else None}
-        by_family: dict[str, dict[str, Any]] = {}
-        for family in {str(row["prompt_family"] or "legacy/unknown") for row in rows}:
-            family_rows = [row for row in rows if str(row["prompt_family"] or "legacy/unknown") == family]
-            family_reported = [row for row in family_rows if row["input_tokens"] is not None
-                               and row["cache_hit_tokens"] is not None]
-            family_total = sum(max(0, int(row["input_tokens"])) for row in family_reported)
-            family_hit = sum(min(int(row["input_tokens"]), max(0, int(row["cache_hit_tokens"])))
-                             for row in family_reported)
-            by_family[family] = {"calls": len(family_rows), "reported_calls": len(family_reported),
-                                 "input_tokens": family_total, "hit_tokens": family_hit,
-                                 "miss_tokens": max(0, family_total - family_hit),
-                                 "hit_rate": round(family_hit / family_total, 4) if family_total else None}
+        roles, families = {}, {}
+        for row in rows:
+            roles.setdefault(str(row["role"]), []).append(row)
+            families.setdefault(str(row["prompt_family"] or "legacy/unknown"), []).append(row)
         return {
-            "calls": len(rows), "reported_calls": len(reported), "unknown_calls": len(rows) - len(reported),
-            "input_tokens": total, "hit_tokens": hit, "miss_tokens": max(0, total - hit),
-            "hit_rate": round(hit / total, 4) if total else None,
+            **_cache_totals(rows),
             "last_at": rows[0]["started_at"] if rows else None,
-            "by_role": by_role,
-            "by_family": by_family,
+            "by_role": {role: _cache_totals(group) for role, group in roles.items()},
+            "by_family": {family: _cache_totals(group) for family, group in families.items()},
             "performance_diagnostic": self._performance_diagnostic([dict(row) for row in rows]),
             "qualified_production": self._qualified_production_cost(novel_id, qualified_task_products),
         }
@@ -540,12 +543,9 @@ class UsageLedger:
             attempted = [item for item in items if item["request_sent"] != 0]
             inputs = [item for item in attempted if _count(item["input_tokens"]) is not None]
             outputs = [item for item in attempted if _count(item["output_tokens"]) is not None]
-            reported = [item for item in inputs if _count(item["cache_hit_tokens"]) is not None
-                        and item["cache_hit_tokens"] <= item["input_tokens"]]
-            # 在途请求的统计尚未结算，不能把它与已结束却未报告缓存的请求混为一类。
-            pending = sum(item["outcome"] == "pending" and not (
-                _count(item["input_tokens"]) is not None and _count(item["cache_hit_tokens"]) is not None
-                and item["cache_hit_tokens"] <= item["input_tokens"]) for item in attempted)
+            reported = [item for item in inputs if _cache_reported(item)]
+            # 在途缺报不计为已完成，也不能冒充零命中。
+            pending = sum(item["outcome"] == "pending" and not _cache_reported(item) for item in attempted)
             prompt = sum(item["input_tokens"] for item in inputs)
             output = sum(item["output_tokens"] for item in outputs)
             denominator = sum(item["input_tokens"] for item in reported)
@@ -619,9 +619,12 @@ class UsageLedger:
 
     @staticmethod
     def _attempt_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """统计所有尝试和已知费用；发送状态、未知费用与处理成功分列。"""
         raw = [row for row in rows if row["input_tokens"] is not None]
         output = [row for row in rows if row["output_tokens"] is not None]
-        cache = [row for row in raw if row["cache_hit_tokens"] is not None and row["cache_write_tokens"] is not None]
+        # 费用分解还需要写缓存量，不能把未知的写入量当作普通输入。
+        cache = [row for row in raw if _cache_reported(row) and _count(row["cache_write_tokens"]) is not None
+                 and row["cache_hit_tokens"] + row["cache_write_tokens"] <= row["input_tokens"]]
         cost = [row for row in rows if row["cost_estimate_micros"] is not None]
         timed = [row for row in rows if row["duration_ms"] is not None]
         return {"calls": len(rows), "request_count": len({row["request_id"] for row in rows}),
@@ -644,6 +647,7 @@ class UsageLedger:
 
     @classmethod
     def _performance_diagnostic(cls, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """按同种请求比较实际命中，保留材料和合同变化供判断。"""
         groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
         for row in rows:
             try:
@@ -668,7 +672,7 @@ class UsageLedger:
                 a.get(name) and a.get(name) == b.get(name) for name in
                 ("stage", "materials_hash", "quality_hash", "system_contract_hash"))
             rates = [row["cache_hit_tokens"] / row["input_tokens"]
-                     if row["input_tokens"] and row["cache_hit_tokens"] is not None else None for row in (before, after)]
+                     if row["input_tokens"] and _cache_reported(row) else None for row in (before, after)]
             comparisons.append({"before_attempt_id": before["attempt_id"], "after_attempt_id": after["attempt_id"],
                 "same_request_retry": before["request_id"] == after["request_id"], "same_scope": bool(same),
                 "before_hit_rate": rates[0], "after_hit_rate": rates[1],
@@ -815,6 +819,9 @@ class ModelAttempt:
                                    and (value is None or type(value) in (int, float)) else str(value)
                                    for key, value in self.fields.get("diagnostic", {}).items()
                                    if key in {"system_contract_hash", "user_prefix_4096_hash", "reference_prefix_hash", "materials_hash", "input_prefix_16k_hashes", "input_characters", "quality_hash", "stage", "request_endpoint", "response_model", "cache_policy", "message_layout", "thinking", "reference_prefix_tokens", "cache_continuation", "request_timeout_seconds", "soft_wait_seconds", "stream_idle_timeout_seconds", "mimo_retry_policy_version", "timeout_policy", "batch_chapter_count"}}}
+        # 传给界面的只取本次实际尝试的数据，独立补交不能沿用父请求的整理记录。
+        fragment["diagnostic"].update({k: v for k, v in self.fields.get("diagnostic", {}).items()
+                                       if k in _CONTEXT_METRICS and type(v) in (int, str)})
         if self.fields.get("diagnostic", {}).get("output_policy") in {"provider_default", "provider_required_model_limit", "model_capacity"}:
             policy = self.fields["diagnostic"]
             upper = self.fields.get("max_output_tokens")

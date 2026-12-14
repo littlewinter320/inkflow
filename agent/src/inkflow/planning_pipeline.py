@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
-import sqlite3
 import re
 import sqlite3
 from uuid import uuid4
@@ -24,7 +23,7 @@ from .project_lock import project_write_lock, project_write_lock_sync
 from .schemas import (ArcPlan, ArcSummary, BookOutlineV2, BookPlan, ChapterCard,
                       PlanBundle, PlanningReviewV2, RollingPlanV2, VolumeCompass,
                       VolumeDetailV2, VolumePlan, PromiseAlignmentPatch, PromiseAlignmentReviewV2,
-                      AcceptedContinuityPatch)
+                      AcceptedContinuityPatch, PlanningTextPatch)
 from .trace import TraceRecorder
 from .runtime import COMPLETION_ATTEMPT_LIMIT
 from .task_settings import active_task_settings, capture_task_settings, validate_task_settings_snapshot
@@ -32,27 +31,21 @@ from .utils import SOURCE_RECOVERY_TOKEN_LIMIT, atomic_write_text, content_hash,
 from .prompts import PROMISE_PLANNING_CONTRACT
 
 
-_WRITER_SYSTEM = """你是墨流 Writer。依照任务指明的层级写小说规划，只输出要求的 JSON。
-已接受正文是发生过的事实，旧大纲和旧未来计划只是待替换方案。人物不能提前知道未发现的线索，物件不能无行动回到旧位置。新线索必须有来源、行动和代价。用户最新明确要求优先于旧规模估计。大纲、卷细纲、逐章规划不得混写；本轮不写小说正文。
-对未来剧情可以创造，对过去事实不能脑补。大纲是方向、细纲是卷级因果、近期规划是可调整的写作假设，不是对未来每件物品和每句对话的承诺。特别核对人物是否受伤、物件最后位置、谁已经知道什么；来源未写明的状态不要当作既成事实。若写“上一次”“第二次”“又”“早已”等承接过去的判断，核对同一个人物、动作与前因确实存在；没有来源就改为首次发生或写成推测，不补造旧事。看整个近期窗口的主线和关键伏笔如何推进，暂时不展开的线索可说明留待何时，不要求每章平均分配。交稿前自己从前章结尾顺到后章开头：关键决定若反转，写出促成改变的行动或代价；已知失物不能在下一处又当成首次发现。每章可保留记录、问话等生活动作，但它们不能反复代替剧情变化，尤其当用户明确要求突破重复时。收到审查意见时，在上一版候选上做最小范围修订，不要整篇重写而引入新矛盾。"""
+# 跨题材共用事实、授权和交付边界。叙事方式由作者和本书资料决定，具体任务在本层输入中给出。
+_WRITER_SYSTEM = """你是墨流 Writer，本次只写指定层级的规划，按交付格式返回 JSON。
+从作者原话提取想看的体验、必须保留的内容、禁止事项、范围和收束要求。按作品的题材、叙事视角、节奏与现有材料选择合适的结构，不套固定情节。未指定的创作空间可以主动设计，不把你的选择冒充作者要求。
+先分清已接受事实、书籍硬约定、人物认知、参考、已有草稿和待审方案。原话可调整未来方案，不能悄悄改写已接受的过去。空白起点按书籍前提展开，有前文时从有依据的状态接起。时间跳转、视角变化、误判与传闻要能分辨，涉及前史的断言须有对应人物和事件的依据。
+全书大纲给出驱动读者追读的核心问题、发展与收束。卷细纲展开本卷各条线索的因果与关键选择。近期章节按指定范围安排实际场景和段落功能，前后状态要接得上。下层可以补足过程，不提前耗尽留给后段的结果。跨层复用同一 thread_id 时保持完整 PromisePlan 定义不变，具体推进写入 promise_beats.expected_change，新承诺才新建编号。
+按本书的叙事意图处理开局、转折、高潮、余韵和留白。推进可以是行动、认知、关系、情感或处境变化。反复和安静片段可以有独立作用，作者要求突破重复时要改变反复的机制和后果。重要变化需要可信的原因与取得途径。交稿前从起点核对到终点，检查时间、人物所知、关键对象状态、伏笔和结果能否同时成立。修订只改变有据问题与必要衔接。"""
 
-_EDITOR_SYSTEM = """你是墨流当前模式负责规划审核的角色，只输出 PlanningReviewV2 JSON。
-审核的是未来方向，不是正文逐句验收。先判断它是否接得上已接受章节、基本符合大纲主线与本卷因果、关键伏笔在整个窗口有推进或合理暂缓、没有明显跑题；不要求每章处理所有线索。允许悬念、暂未揭晓的人物动机和有衔接的未来变化。不要把旧未来提案、每件物品的预想位置、文风或某章尚未写明的细节当成正史硬约束。对近期窗口，还须从前章结尾顺读到后章开头：关键决定突然反转却无促成改变的桥接、已知状态被当成新发现、整段重复同一种行动而没有用户要求的推进，都属于需要 Writer 定点修订的因果或任务覆盖问题，不能在 summary 指出来却仍判 pass。同一地点、相同调查主题或两章都记录信息不等于重复；只有目标、阻力和结果几乎不变且占据整个窗口推进时才据此拦截。未来新线索不要求旧正文预先出现，但重要证据须有合理取得路径，不能恰巧送到主角手里就解决难题。规划中纸张从工具箱取到台面再放回等日常动作可以省略，不是物件瞬移；只有关键物件位置造成剧情不可能、持有人无合理取得途径或直接违背已接受事实，才拦截，普通收纳细节只给建议。另须核对“上一次”“第二次”“又”“早已”等关于过去的断言：同一个人是否真做过所称的事，不能把甲的动作归给乙，也不能把未来新设想倒灌成已发生的旧事。若这类无来源断言影响关键因果，判 revise 并要求最小修改；不影响因果的模糊措辞只给建议。已接受事实明确冲突、关键人物无途径获知信息、关键物件凭空回归，或违背用户明确硬要求且影响主线，也判 revise。审美分歧和可合理补足的小留白只写建议，不拦截。pass 至少给一条能逐字定位到外部来源和候选的主线/衔接依据；revise 可以用来源对照候选，或用同一候选中前后两章的原句证明内部矛盾。最严重的阻断问题必须在 evidence 中有对应原句；无法定位的疑虑只能留在 summary 作建议。evidence 最多三条，每个 excerpt 是对应文本里的连续原文，不拼接，不加解释。若判 revise，summary 和 repair_instruction 说明具体矛盾及最小修法，不代写规划。"""
+_EDITOR_SYSTEM = """你负责独立审核当前层的规划，按 PlanningReviewV2 返回 JSON，不代写方案。
+分别核对作者目标与限制、既有事实与上层规划、候选内部因果、指定范围与交付格式。判断要适合本书的题材、节奏、视角和结构。只审核本层应承担的事项。新书对照书籍前提和作者要求，有前文时核对接续状态，未来可变的提案与尚未采纳的草稿不作正史。
+先检验两处陈述能否共存。核对对象身份、时间、叙述视角、信息来源与可信度，区分过去事实、回述、预期和误判。关键状态、信息取得和选择反转必须有可成立的过程。允许有意留白、非线性、慢热和反复，普通省略或审美差异只在 summary 建议，不得强求固定动作、统一情绪或每章高潮。
+对照起点与终点，说明哪些变化回应了作者期待。要求破除重复时，比较相邻段落的叙事作用和实际后果，相似用词不足以判重复。关键因果无法成立、与已接受事实排他冲突、明确任务未兑现或跨层严重偏离时判 revise。指出具体冲突为何不能共存，或哪项明确要求没有实现。确实缺必要来源时判 insufficient_context，列明缺哪项，不能猜测。
+evidence 最多三条，双方 excerpt 都须是连续逐字原文，不拼接、不加解释。pass 至少一条依据能在独立来源和候选分别定位。revise 引用原要求或来源对照候选，也可引用同一候选内部相冲突的两处。最严重的阻断问题必须有对应依据，summary 和 repair_instruction 说明影响与最小修订范围。无法定位的疑虑不能要求 Writer 重写。"""
 
-
-# Planning is a proposal. A missing transition is not a contradiction when
-# the cited events can coexist; this rule prevents advisory notes from
-# consuming two Writer rewrites and leaving a sound candidate unpublished.
-_EDITOR_SYSTEM += """\n判事实矛盾前做共存检验：逐字引用的两件事若发生在不同日期、不同纸张或不同人物视角，能够同时为真，就不是事实矛盾。读者可能误解、缺一句交代、线索暂未解释或人物对动作的主观解读，也不等于剧情不可能；只在 summary 给出改善建议。事实类 revise 须有已接受事实冲突、关键人物确无途径获知信息、关键物件确实凭空回归等排他性依据；在 finding 中说明为何不能同时成立。另有独立的用户任务覆盖检查：用户明确要求打破某种反复出现的行动结构，而候选多数章节仍照旧循环，也判 revise，即使没有事实矛盾；须引用用户原话与多个候选章节的原句，说明最小重组范围。若仅能说“可能”“容易”“建议明确”“未说明”，但无事实冲突或明确要求未兑现的证据，应判 pass 并保留建议。"""
-
-_WRITER_SYSTEM += """\n近期规划要让前章行动造成后章的新选择或代价。安静的生活章节可以保留，但若用户明确要求打破重复，不能只更换问话对象、公告或纸张，再让人物回到原处记录；在整个窗口里改变至少一条行动路径、人物关系、风险或可证实的局面。不要为制造变化凭空送来决定性证据，优先让人物以已有材料作不同选择并承担后果。"""
 _WRITER_SYSTEM += PROMISE_PLANNING_CONTRACT
-_WRITER_SYSTEM += "\n同一thread_id跨大纲、卷细纲和章节窗口代表同一份完整PromisePlan，所有定义字段必须逐字一致。下层的具体推进写入promise_beats.expected_change，不得另写一份同ID但条件或里程碑不同的合同；新承诺才使用新编号。"
 _EDITOR_SYSTEM += PROMISE_PLANNING_CONTRACT
-_EDITOR_SYSTEM += """\n事实共存不等于任务完成。另从窗口起点到终点比较人物目标、障碍、实际选择与后果；当用户明确要求突破重复，而连续数章只是换人问话、看通知、回铺整理且没有推进目标或改变局面时，可判 revise，并引用这些章节的原句说明重复模式及最小重组范围。不要要求每章都有高潮，也不要因为单章安静就否决慢热叙事。"""
-_EDITOR_SYSTEM += """\n若判 pass，summary 要说清窗口收尾相比起点发生了什么由人物行动造成的局面变化或代价。单纯多得一条消息、又记了一张纸、把材料换地方藏，不自动等于任务要求的剧情推进；人物仍可保持谨慎，关键是谨慎带来新关系、新阻力或新的可执行选择。找不到这种变化而用户明确要打破重复时，应判 revise 并指出最小受影响章节段，不要用“线索逐步增多”代替实际后果。"""
-_EDITOR_SYSTEM += """\n交卷前专门核对全篇关键物件与人物的终态：同一物件若写成仍失踪/不归还，又写成主角拿到或被人放回，须解释是否确为不同物件，否则判 revise；“最后一次出现”若在不同卷重复，也须判 revise 并引用前后原句。不能只审核每段局部合理性。"""
-_EDITOR_SYSTEM += """\n区分已完成状态的回述与再次首次发生：“已经写上”等状态表述不能仅凭叙述所在时段推断成刚发生。须引用实际重复行动或排他的发生时间；普通拿取、携带、收纳的省略仍按前述共存规则判断。修订意见只要求改变有据问题及必要衔接，不能为了单处问题重写整层。"""
 
 # 三层规划复用公开说明要求；原始字段、内容版本与发布核验继续保持原合同。
 _WRITER_SYSTEM += PUBLIC_RESULT_LANGUAGE
@@ -71,11 +64,70 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def _apply_planning_patch(candidate: Any, patch: AcceptedContinuityPatch) -> Any:
-    """复用唯一原句替换，仅派生当前候选；完整Schema及规划对象身份仍须通过。"""
+def _read_planning_patch(raw: str) -> PlanningTextPatch | AcceptedContinuityPatch:
+    """按保存格式严格读取，不将损坏的新补丁回退成可编辑 JSON 结构的旧格式。"""
+    value = json.loads(raw)
+    if isinstance(value, dict) and "format" in value:
+        return PlanningTextPatch.model_validate(value)
+    return AcceptedContinuityPatch.model_validate(value)
+
+
+def _patch_plan_text(candidate: Any, patch: PlanningTextPatch) -> Any:
+    """对原始字段逐字定位。仅改字符串，禁止改键、编号、边界和引用身份。"""
     from .engine import _apply_unique_replacements
-    updated = type(candidate).model_validate_json(_apply_unique_replacements(
-        candidate.model_dump_json(indent=2), [(edit.target_excerpt, edit.replacement) for edit in patch.edits]))
+    data = candidate.model_dump(mode="json")
+    # 先找全所有目标，校验通过后一次合并。后一个编辑不能命中前一个编辑新生成的文字。
+    locations: list[tuple[Any, str | int, str]] = []
+
+    def collect(node: Any) -> None:
+        """只遍历结构内的业务文字，不把模型给出的字符串解释为路径、命令或 JSON。"""
+        if not isinstance(node, (dict, list)):
+            return
+        for key, part in (node.items() if isinstance(node, dict) else enumerate(node)):
+            if isinstance(key, str) and (key.endswith(("_id", "_ids")) or key == "id"):
+                continue
+            if isinstance(part, str):
+                locations.append((node, key, part))
+            else:
+                collect(part)
+
+    collect(data)
+    changes: dict[int, list[tuple[str, str]]] = {}
+    inserts: dict[int, list[str]] = {}
+    for edit in patch.edits:
+        matches = [i for i, (_, _, text) in enumerate(locations) if edit.target_excerpt in text]
+        if len(matches) != 1 or locations[matches[0]][2].count(edit.target_excerpt) != 1:
+            raise ValidationGateError("定位原句必须只出现在一个字段内且仅出现一次。")
+        pos = matches[0]
+        node, _, _ = locations[pos]
+        if edit.insert_after:
+            if (pos in inserts or not isinstance(node, list) or not all(isinstance(v, str) for v in node)
+                    or any(not v.strip() or v in node for v in edit.insert_after)
+                    or len(set(edit.insert_after)) != len(edit.insert_after)):
+                raise ValidationGateError("新增内容必须是不重复的字符串列表项，且同一位置只能追加一次。")
+            inserts[pos] = edit.insert_after
+        if edit.target_excerpt != edit.replacement:
+            changes.setdefault(pos, []).append((edit.target_excerpt, edit.replacement))
+    if not changes and not inserts:
+        raise ValidationGateError("局部修订没有实际变化。")
+    for pos, edits in changes.items():
+        node, key, original = locations[pos]
+        # 允许完整替换一个短字段，禁止把改动跨到相邻字段。
+        node[key] = edits[0][1] if len(edits) == 1 and edits[0][0] == original else _apply_unique_replacements(original, edits)
+    for pos in sorted(inserts, reverse=True):
+        node, key, _ = locations[pos]
+        node[key + 1:key + 1] = inserts[pos]
+    return type(candidate).model_validate(data)
+
+
+def _apply_planning_patch(candidate: Any, patch: AcceptedContinuityPatch | PlanningTextPatch) -> Any:
+    """新版从字段派生候选，历史原始修改只按旧证据重放。两者均核整份结构和不可变身份。"""
+    if isinstance(patch, PlanningTextPatch):
+        updated = _patch_plan_text(candidate, patch)
+    else:
+        from .engine import _apply_unique_replacements
+        changes = [(edit.target_excerpt, edit.replacement) for edit in patch.edits]
+        updated = type(candidate).model_validate_json(_apply_unique_replacements(candidate.model_dump_json(indent=2), changes))
     identities = ("volume_no", "chapter_start", "chapter_end", "anchor_chapter")
     if any(getattr(candidate, key, None) != getattr(updated, key, None) for key in identities):
         raise ValidationGateError("局部规划补丁改变了卷号、正史锚点或范围，原候选保留。")
@@ -317,6 +369,8 @@ def _restore_planning_review_quotes(review: PlanningReviewV2, candidate: str, so
                   for position in range(match.start(), match.end())}
         positions = [position for position in range(len(text)) if position not in breaks]
         return "".join(text[position] for position in positions).translate(display), positions
+    # 一份候选和一份外部来源只建立一次位置映射。限定在这次核证内，换版本不可复用。
+    display_index = {}
     evidence, proofs = [], []
     for index, item in enumerate(review.evidence):
         changes = {}
@@ -328,11 +382,15 @@ def _restore_planning_review_quotes(review: PlanningReviewV2, candidate: str, so
             matches = []
             target, _ = display_text(quote)
             for text in texts:
-                normalized, positions = display_text(text)
+                if text not in display_index:
+                    display_index[text] = display_text(text)
+                normalized, positions = display_index[text]
                 start = normalized.find(target)
-                while start >= 0:
+                while start >= 0 and len(matches) < 2:
                     matches.append((text, positions[start], positions[start + len(target) - 1] + 1))
                     start = normalized.find(target, start + 1)
+                if len(matches) > 1:
+                    break  # 已证实不唯一，不继续收集大量重复原句的位置。
             # 取回的是含分段的完整连续原文；空格、字词、其他标点、重复位置和拼接仍拒绝。
             if len(matches) != 1:
                 continue
@@ -344,36 +402,6 @@ def _restore_planning_review_quotes(review: PlanningReviewV2, candidate: str, so
                            "original_quote": quote, "source_quote": actual})
         evidence.append(item.model_copy(update=changes) if changes else item)
     return review.model_copy(update={"evidence": evidence}), proofs
-
-
-def _repeated_user_rejected_pattern(instruction: str, plan: RollingPlanV2) -> str:
-    """Catch an explicit anti-repetition request that a model review waved through.
-
-    This narrow check does not judge style or demand action in every chapter.
-    It only catches a whole-window recurrence of the very actions the user
-    named, so the Writer can recompose the window before publication.
-    """
-    if len(plan.chapters) < 5 or not re.search(r"别再|不要再|别沿用|不要沿用|避免反复|不想再", instruction):
-        return ""
-    motifs = {
-        "问话": (r"问话|问一句|问人|逐户问|换人问", r"问|询问|打听"),
-        "回铺": (r"回铺|回到铺|回店|回去记", r"回铺|回到铺|回了铺|回店"),
-        "记纸": (r"记纸|交货单|反复记录|整理线索", r"旧交货单|空白交货单|写进.*纸|记在.*纸"),
-    }
-    rejected = [(label, pattern) for label, (named, pattern) in motifs.items()
-                if re.search(named, instruction)]
-    if len(rejected) < 2:
-        return ""
-    repeated = [(label, sum(bool(re.search(pattern, chapter.body)) for chapter in plan.chapters))
-                for label, pattern in rejected]
-    pervasive = [(label, count) for label, count in repeated
-                 if count >= max(4, (len(plan.chapters) * 3 + 3) // 4)]
-    if len(pervasive) < 2:
-        return ""
-    counts = "、".join(f"{label} {count}/{len(plan.chapters)} 章" for label, count in pervasive)
-    return (f"用户明确要求摆脱的行动组合仍贯穿多数章节（{counts}）。"
-            "请重组目标窗口的行动和后果，让选择真正改变人物关系、风险或局面；"
-            "安静章节可以保留，不要求每章都有高潮。")
 
 
 def _render_outline(value: BookOutlineV2) -> str:
@@ -394,7 +422,14 @@ def _render_detail(value: VolumeDetailV2) -> str:
 
 
 def _render_window(value: RollingPlanV2) -> str:
-    lines = [f"# 第 {value.anchor_chapter}～{value.chapters[-1].chapter_no} 章近期规划", "", "> 规划协议 v2；已接受的衔接章只读，以下未来章节尚不是正史。", "", f"## 第 {value.anchor_chapter} 章 · 已接受正文衔接", "", value.anchor_summary.strip(), ""]
+    """开书衔接显示书籍前提，不生成虚构的第零章或正史记录。"""
+    anchor = value.anchor_chapter
+    heading = f"第 {anchor} 章 · 已接受正文衔接" if anchor else "开书前提与初始局面"
+    # 已生效窗口重新渲染后会逐字验哈希，非开书窗口须保留原格式。
+    note = ("> 规划协议 v2；已接受的衔接章只读，以下未来章节尚不是正史。" if anchor else
+            "> 规划协议 v2。未来章节尚不是正史。")
+    lines = [f"# 第 {anchor or 1}～{value.chapters[-1].chapter_no} 章近期规划", "",
+             note, "", f"## {heading}", "", value.anchor_summary.strip(), ""]
     if value.promises:
         lines += ["## 当前窗口新增承诺（未来规划）", "", json.dumps([item.model_dump(mode="json") for item in value.promises], ensure_ascii=False, indent=2), ""]
     for chapter in value.chapters:
@@ -1150,7 +1185,8 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                            for name in ("BOOK.md", "PLAN.md", "OUTLINE.md", "STORY_DETAIL.md", "RECENT_PLAN.md",
                                         "planning/active-v2.json")}
     accepted = project.db.accepted_chapters()
-    if not accepted or int(accepted[-1]["chapter_no"]) != anchor:
+    # 新书可先建三层规划。只在确实没有正史时允许空起点，仍由发布事务复核完整正史快照。
+    if type(anchor) is not int or anchor != (int(accepted[-1]["chapter_no"]) if accepted else 0):
         raise ValidationGateError("规划起点必须是当前最后一章已接受正文；不会改写或跳过正史。")
     trace = TraceRecorder(project.root, "planning-v2", engine.settings.trace_level)
     scope = active_task_settings.get()
@@ -1169,6 +1205,8 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
         if not content:
             raise ValidationGateError(f"第 {item['chapter_no']} 章正史文件缺失或版本不符，暂不重设计剧情。")
         canon.append(content)
+    # 新书从第 0 章规划，没有可引用的正史锚点。已接收章节缺原文仍由上面逐章拦截。
+    anchor_text = canon[-1] if canon else ""
     cited_canon = []
     from .context import named_prior_chapters
     cited_order = named_prior_chapters(instruction, anchor + 1, set())
@@ -1200,6 +1238,8 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
     stable_sources = f"【书籍设定】\n{book}\n【已接受章节摘要】\n{summaries}\n【时序化事实与伏笔】\n{state_context}\n【最近三章全文】\n" + "\n\n".join(canon)
     from .manual_edits import ManualEditsService
     manual_edits = ManualEditsService(project)
+    if not accepted:
+        stable_sources += "\n【开书边界】当前没有已接受正文。从书籍前提和已核对的设定设计未来，不虚构前史。已有草稿不算正史。"
     if focus != "chapter-window":
         for job in manual_edits.jobs().values():
             if job["kind"] == "setting_document" and job["relative_path"] in {"OUTLINE.md", "STORY_DETAIL.md", "RECENT_PLAN.md", "PLAN.md"} and job["status"] not in {"superseded", "discarded", "reconciled"}:
@@ -1451,7 +1491,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
         latest_instruction = effective_instruction
     creative_revision = bool(re.search(
         r"(?:别再|不要再|不能再|换一种|改成|重排|重新安排).{0,70}"
-        r"(?:剧情|人物|章节|规划|行动|节奏|走向|选择|问话|记录|重复)",
+        r"(?:剧情|人物|章节|规划|行动|节奏|走向|选择|结构|冲突|视角|情绪|重复)",
         latest_instruction,
     ))
     atomic_write_text(trace.run_dir / "task-root-intent.txt", root_intent)
@@ -1540,7 +1580,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                         if not base.is_file() or not patch.is_file():
                             return False
                         rebuilt = _apply_planning_patch(model_type.model_validate_json(_read(base)),
-                            AcceptedContinuityPatch.model_validate_json(_read(patch)))
+                            _read_planning_patch(_read(patch)))
                         if rebuilt != returned:
                             return False
                         writer_origins[path] = path
@@ -1638,6 +1678,27 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                                            "candidate_hash": content_hash(_read(prior_candidate))})
                 except ValueError:
                     resumed_candidate = None
+                # Writer 已交局部修改、合并却中断时，只重放同源且底稿完全相同的唯一补丁。
+                # 不沿用旧审核。把派生凭据留给新一轮核验，避免重新请求同一次修改。
+                if (resumed_candidate and matching_dependencies
+                        and previous_review_identity_matches and not creative_revision and not recheck_saved_dependencies):
+                    pending_patches = [path for path in previous_run.glob(f"{stage}-writer-patch-*.json")
+                        if not path.with_name(path.name.replace("writer-patch-", "writer-return-")).exists()
+                        and _read(path.with_name(path.name.replace("writer-patch-", "writer-base-"))) == _read(prior_candidate)]
+                    if len(pending_patches) == 1:
+                        raw_patch = _read(pending_patches[0])
+                        try:
+                            recovered = _apply_planning_patch(resumed_candidate, _read_planning_patch(raw_patch))
+                        except (ValueError, ValidationGateError):
+                            trace.record(f"{stage}.patch-recovery", "skipped", "上次补丁不能唯一复原，保留原底稿重核。")
+                        else:
+                            atomic_write_text(trace.run_dir / f"{stage}-writer-base-1.json", _read(prior_candidate))
+                            atomic_write_text(trace.run_dir / f"{stage}-writer-patch-1.json", raw_patch)
+                            atomic_write_text(trace.run_dir / f"{stage}-writer-return-1.json", recovered.model_dump_json(indent=2))
+                            resumed_candidate = recovered
+                            previous_candidate = _stage_text(recovered)
+                            trace.record(f"{stage}.patch-recovery", "completed", "已按原底稿复原上次局部修改，提交独立复审。",
+                                metadata={"source_run_id": previous_run.name, "patch_hash": content_hash(raw_patch)})
         if (focus == "chapter-window" and stage == "chapter-window"
                 and active_source_run is not None and previous_run == active_source_run):
             # A whole-window replan starts from canon and approved upper layers,
@@ -1665,7 +1726,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                 focus_body = revised[next(iter(focus_chapters))].body
                 exact = [item for item in prior_review.evidence
                          if item.candidate_excerpt in previous_candidate
-                         and item.source_excerpt in (instruction + canon[-1] + state + _render_detail(active_detail))]
+                         and item.source_excerpt in (instruction + anchor_text + state + _render_detail(active_detail))]
                 # An extra paraphrased citation is a report-format flaw, not
                 # proof that the whole edited chapter failed. Retain only real
                 # exact evidence when the focused correction itself is cited.
@@ -1673,7 +1734,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                         and prior_review.confidence >= min_review_confidence
                         and len(exact) >= 2
                         and any(item.candidate_excerpt in focus_body
-                                and item.source_excerpt in (instruction + canon[-1]) for item in exact)):
+                                and item.source_excerpt in (instruction + anchor_text) for item in exact)):
                     atomic_write_text(candidate_path, resumed_candidate.model_dump_json(indent=2))
                     atomic_write_text(review_path, prior_review.model_copy(update={"evidence": exact}).model_dump_json(indent=2))
                     trace.record(f"{stage}.review-reuse", "completed",
@@ -1730,9 +1791,10 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                 chapter_body_note = ("\n【逐章交稿长度】每章 body 至少200个汉字，后面的章节也要写全；"
                                      "交代具体场景、人物目标、阻力、选择、可见后果及承接下一章的钩子。"
                                      "同时填写 time_location、goal、obstacle、decision、consequence、scenes、hook_question，"
-                                     "这些结构字段与 body 一致，写具体动作因果，不填通用口号。不要用重复记纸凑字数。"
+                                     "这些结构字段与 body 一致，写具体动作因果，不填通用口号。不要复述相同情节凑字数。"
                                      if stage == "chapter-window" else
                                      "\n【本层交稿长度】body 字段自身须有5000～25000个字符；"
+                                     "建议预留余量，按约 6500 字展开，分段写清关键事件的起因、抉择、后果与后续牵连。"
                                      "卷表、伏笔与其他结构字段不计入这个长度。充分交代本层剧情因果、人物选择、"
                                      "谜题证据与收束，不重复堆字；只返回符合既有结构的完整候选。")
                 focused_note = ("\n【定点返回】只返回第 " + "、".join(str(number) for number in sorted(focus_chapters))
@@ -1747,21 +1809,32 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                     atomic_write_text(trace.run_dir / f"{stage}-writer-base-{attempt + 1}.json", base_json)
                     prompt = (f"{source}\n\n【用户最新授权】\n{instruction}\n\n【本层任务】\n{task}"
                         f"\n【当前候选JSON，补丁逐字定位的唯一底稿】\n{base_json}\n{feedback}"
-                        "\n只返回edits与reason，不重发完整候选。最多四处，每处target_excerpt须在上面JSON文本中唯一出现，"
-                        "replacement为对应JSON文本的最小替换；JSON内的引号与反斜杠须原样保留。"
-                        "只修有据问题与必要衔接，同步涉及的body、时间及承诺条件；不改卷号、章号、范围或承诺编号。")
+                        "\n只交有依据的局部文本修改和理由，最多四处。每处 target_excerpt 取自唯一一个文字字段的连续原句，"
+                        "replacement 只写替换文字。不要手写字段名、数组边界或拼接 JSON。新增列表项用 insert_after 数组，"
+                        "原条目无需改动则 replacement 等于原句。保留卷章范围、编号和全部引用身份。")
                 stage_budget = await engine._native_recovery_attempts(project, "planning." + stage, anchor,
                     legacy_attempts=legacy_attempts, reserve=True)
                 writer = await engine.provider.generate_json(
                     system_prompt=_WRITER_SYSTEM,
                     user_prompt=prompt,
-                    output_model=AcceptedContinuityPatch if local_patch else model_type, effort="high", thinking=False,
+                    output_model=PlanningTextPatch if local_patch else model_type, effort="high", thinking=False,
                     max_tokens=min(engine.settings.max_output_tokens, 8192) if local_patch else engine.settings.max_output_tokens,
                     timeout_seconds=engine.settings.planning_timeout_seconds, agent_role="writer",
                 )
                 if local_patch:
                     atomic_write_text(trace.run_dir / f"{stage}-writer-patch-{attempt + 1}.json", writer.data.model_dump_json(indent=2))
-                    candidate = _apply_planning_patch(candidate, writer.data)
+                    try:
+                        candidate = _apply_planning_patch(candidate, writer.data)
+                    except (ValueError, ValidationGateError) as exc:
+                        # 无效补丁没有产生新候选。仅退回原 Writer 更正位置和格式，原审核要求不变。
+                        if stage_budget["attempts"] >= stage_budget["limit"]:
+                            raise PlanningNeedsAttention("规划局部修改无法和原底稿合并，原候选已保留。",
+                                "对照当前候选的唯一原句修正补丁，不重做已通过的上游规划。") from exc
+                        trace.record(f"{stage}.patch", "rejected", "局部修改无法合并，保留底稿，只更正补丁。")
+                        feedback = feedback.split("\n【补丁格式纠正】", 1)[0] + (
+                            "\n【补丁格式纠正】上次修改不能合并。用原底稿中唯一的连续片段，"
+                            "不得跨字段定位。列表新增项单独提供，勿改章号、范围或承诺编号。")
+                        return "write_candidate"
                 else:
                     candidate = writer.data
                 atomic_write_text(trace.run_dir / f"{stage}-writer-return-{attempt + 1}.json", candidate.model_dump_json(indent=2))
@@ -1800,13 +1873,9 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
         async def review_candidate() -> str | None:
             """由独立角色选择通过或定点修订；无依据指控不能触发 Writer。"""
             nonlocal review, feedback
-            pattern_hint = _repeated_user_rejected_pattern(effective_instruction, candidate) if stage == "chapter-window" else ""
-            if stage == "chapter-window" and replan_window:
-                pattern_issue = _repeated_user_rejected_pattern(effective_instruction, candidate)
-                if pattern_issue:
-                    trace.record(f"{stage}.user-constraint.{attempt + 1}", "needs_review",
-                                 pattern_issue, metadata={"source": "explicit_user_request"})
-            source_for_review = (f"【用户当前要求】\n{instruction}\n【已接受锚点正文】\n{canon[-1]}\n"
+            anchor_source = (f"【已接受锚点正文】\n{anchor_text}\n" if anchor_text else
+                             f"【书籍设定】\n{book}\n【开书边界】尚无已接受正文，按书籍设定核对开篇。\n")
+            source_for_review = (f"【用户当前要求】\n{instruction}\n" + anchor_source
                                  + ("【本次点名的已接受前章】\n" + "\n\n".join(cited_canon) + "\n" if cited_canon else "")
                                  + f"【时序化事实与伏笔】\n{state_context}\n"
                                  + review_settings_context + thread_context
@@ -1820,7 +1889,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                 source_for_review += frozen_preferences
             quote_bank = []
             original_text = "\n".join([*(item["excerpt"] for item in thread_evidence["loaded_sources"]),
-                                        canon[-1], *cited_canon, *canon[:-1]])
+                                        anchor_text or book, *cited_canon, *canon[:-1]])
             for segment in re.split(r"(?<=[。！？；\n])", original_text):
                 excerpt = segment.strip()
                 if 12 <= len(excerpt) <= 300:
@@ -1834,7 +1903,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                 review_prompt += ("\n【用户拒绝的重复与本窗口推进】按原话识别行动组合，包括不同措辞的同类行动；"
                                   "比较起点与终点的目标、选择、关系、风险和实际后果。词频只能提供线索，"
                                   "若有真实变化允许慢热和再次行动；若未覆盖明确要求，用问题章原句与用户原话定位，"
-                                  "说明最小重组范围。结构字段与 body 必须相容。\n窄规则线索：" + (pattern_hint or "无，仍按语义审核"))
+                                  "说明最小重组范围。结构字段与 body 必须相容。")
             if engine.settings.prompt_cache_layout_version < 5:
                 # 新布局已在Provider末尾提醒；旧布局也补交付核对，不改冻结的系统合同。
                 review_prompt += ("\n【交付核对】判pass或revise至少给一条evidence，同时逐字引用候选和对照来源，"
@@ -1969,8 +2038,8 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                     user_prompt=(review_prompt + "\n\n【同一审核的共存复核】\n" + review.model_dump_json()
                                  + "\n逐项判断引用的两个事实能否同时成立；日常动作或先后发生的新事件无需额外证明。"
                                  "来源引文若只记录了部分观察，不得说未记录的细节当时也已写下。"
-                                 "工作人员被主动询问后说明查询方向，不等于无代价送来原始证据。"
-                                 "若改判 pass，至少一条 evidence.source_excerpt 必须逐字取自【来源】的已接受正文或当前生效规划，不能全引候选内部句子。"
+                                 "区分获得线索和证实结论，依据作品规则判断所得信息是否足以支持角色后续选择。"
+                                 "若改判 pass，至少一条 evidence.source_excerpt 必须逐字取自本次独立来源，按实际可用的书籍约定、作者要求、已接受正文或上层规划核对。"
                                  "若仍判 revise，指出排他性矛盾或缺失的必需因果链；"
                                  "若只是可能误读、少一句说明，改判 pass 并将建议留在 summary。"
                                  "不要让 Writer 为审核措辞问题重写。"),
@@ -2552,9 +2621,15 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
     superseded_files: list[dict[str, str]] = []
 
     try:
+        # 层级完成由已核对的产物驱动，正式生效另看发布回执，避免把模型返回当作作者已采用。
+        trace.record("preparation.outline", "started", "正在准备并核对全书方向、关键转折和结局。")
         outline_task = (f"重设计全书大纲约5000～25000字，必须有主线、背景设定、重要场景、人物变化、主要高潮、大致结局和连续的卷级方向。"
                         f"前 {anchor} 章已经发生，不得更改；已接受正文可能跨多个卷，不能把它们强行合成第一卷。用户明确卷数和总章数时必须保持，未指定才可合理调整；每卷至少10章。body 不写逐章计划。"
                         f"\n本次代码核验的明确规模：{json.dumps(scope_constraints, ensure_ascii=False)}")
+        if not anchor:
+            outline_task += (f"尚无正史。近期需覆盖第1～{end}章，第一卷须容纳该范围。"
+                             "除作者明确调整全书规模外，按书籍已有卷数和章数安排远期方向，不能把近期数量当成全书规模。"
+                             "已核实的基础设定是约束，尚无依据的新增创意写入大纲作为未来提案。")
         if focus == "outline" and preserved_outline is not None:
             outline_task = ("只修改生效全书大纲，保留既有卷号与各卷起止章，不改正史；"
                             "下游细纲和近期规划本轮只做必要相容性审核，不自动重写。\n生效大纲："
@@ -2574,12 +2649,14 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
         if ((total_chapters is not None and outline.volumes[-1].chapter_end != total_chapters)
                 or (volume_count is not None and len(outline.volumes) != volume_count)):
             raise ValidationGateError("全书候选规模与用户确认范围不同，未发布。")
+        trace.record("preparation.outline", "completed", "全书大纲已核对，继续当前卷。")
+        trace.record("preparation.detail", "started", "正在核对当前卷的情节推进、伏笔和转折。")
         outline_text = _render_outline(outline)
         volume = next((item for item in outline.volumes if item.chapter_start <= anchor + 1 <= item.chapter_end), None)
         if volume is None or end > volume.chapter_end:
             raise ValidationGateError("用户要求的近期范围跨越或超出本次卷边界；大纲已保存，需按涉及卷逐个细化。")
         detail_task = (f"只细化第 {volume.volume_no} 卷第 {volume.chapter_start}～{volume.chapter_end} 章，body 约5000～25000字。"
-                       "写主支线、前因后果、场景和新人物特征、冲突升级、伏笔种收与高潮；rough_chapter_beats 是粗略章程，不写逐章完整执行卡。")
+                       "写主支线、关键人物、前因后果和起伏收束。rough_chapter_beats 从卷首覆盖到卷末，长卷按连续章节段分组，最多80项。每项写清所覆盖范围与阶段变化，不写逐章执行卡。")
         if active_detail is not None:
             detail = active_detail
             atomic_write_text(trace.run_dir / "volume-detail-candidate.json", detail.model_dump_json(indent=2))
@@ -2588,15 +2665,21 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
             detail = await generate_and_review("volume-detail", VolumeDetailV2, stable_sources + "\n【已审核大纲候选】\n" + outline_text, detail_task)
         if (detail.volume_no, detail.chapter_start, detail.chapter_end) != (volume.volume_no, volume.chapter_start, volume.chapter_end):
             raise ValidationGateError("卷细纲改变了大纲卷边界，候选未发布。")
+        trace.record("preparation.detail", "completed", "当前卷细纲已核对。")
+        trace.record("preparation.window", "started", f"正在安排第 {anchor + 1}～{end} 章并逐项核对。")
         detail_text = _render_detail(detail)
-        plan_task = (f"生成第 {anchor}～{end} 章规划；第 {anchor} 章已是正史，只写100～500字衔接摘要，不改它。"
+        origin = (f"第 {anchor} 章已是正史，只写100～500字衔接摘要，不改它。" if anchor else
+                  "从第一章开始，anchor_chapter 填0，anchor_summary 用100～500字说明开书前提和人物初始处境，不编前史。")
+        plan_task = (origin +
                      f"chapters 仅含第 {anchor + 1}～{end} 章，每章 body 约250～500字，含人物认知、场景、核心行动、阻力选择与后果、伏笔、钩子和收尾。"
                      "与大纲主线和本卷细纲基本吻合、接住已发生事实即可；未来细节允许有因果衔接的变化和留白，不能把旧提案当成不可变正史。"
-                     "让这段规划有实质推进：相邻章节不要反复去同一处问同一件事、回铺抄一遍再等待；安排新的选择、阻力或后果，不重复已经发生的事件。")
+                     "相邻章节应有可辨认的作用，说明如何承接、推进或改变读者的预期。有意回环时交代视角、意义或后果的变化。")
         plan = await generate_and_review("chapter-window", RollingPlanV2, stable_sources + "\n【已审核大纲候选】\n" + outline_text + "\n【已审核卷细纲候选】\n" + detail_text, plan_task)
         expected = list(range(anchor + 1, end + 1))
         if plan.anchor_chapter != anchor or [item.chapter_no for item in plan.chapters] != expected:
             raise ValidationGateError("近期规划没有准确覆盖用户范围，候选未发布。")
+        trace.record("preparation.window", "completed", "近期规划已覆盖指定章节，尚待跨层核对与发布。")
+        trace.record("preparation.publication", "started", "正在核对三层规划的衔接、来源和发布条件。")
         outline,detail,plan = await align_promises(outline,detail,plan)
         outline_text = _render_outline(outline)
         detail_text = _render_detail(detail)
@@ -2634,6 +2717,7 @@ async def redesign_existing_story(engine: Any, root: str | Path, *, anchor: int,
                         **{name:content_hash(_read(trace.run_dir / name)) for name in _alignment_artifact_names()
                            if (trace.run_dir / name).is_file()}},
                 })
+            trace.record("preparation.publication", "waiting_user", "三层候选已审核，等待你决定是否正式采用。")
             trace.finish(status="waiting_user", summary="三层候选审核通过，等待用户确认正式采用")
             return {"status": "waiting_user", "decision": "awaiting_confirmation",
                     "candidate_run_id": trace.run_id,

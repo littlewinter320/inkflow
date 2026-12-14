@@ -23,10 +23,11 @@ from .config import Settings
 from .context import ContextBuilder, active_batch_context, planning_bundle_for_chapter, mandatory_rules_context as _mandatory_rules_context
 from .outline_context import outline_neighbor_boundaries, outline_sections, replace_outline_range, replace_story_detail_volume
 from .planning_pipeline import PlanningNeedsAttention, load_active_planning, redesign_existing_story, synchronize_v2_projection
-from .errors import ConfigurationError, InkFlowError, ProjectError, ProviderError, ValidationGateError
+from .errors import ConfigurationError, InkFlowError, ProjectError, ProviderError, ReviewDraftChanged, ValidationGateError
 from .project import InkFlowProject, render_book_brief
 from .project_lock import batch_workflow_lock, chapter_operation_locked, project_mutation_locked, project_mutation_locked_sync, project_write_lock, project_write_lock_sync
-from .role_protocol import normalize_role, check_owners_for_mode, new_task_mode, assessment_criteria_for_role
+from .role_protocol import (normalize_role, check_owners_for_mode, new_task_mode, assessment_criteria_for_role,
+                            coverage_passed, primary_review_owner)
 from .prompts import (
     ARC_AUDIT_SYSTEM,
     EDITOR_FACT_EVIDENCE_SYSTEM,
@@ -53,7 +54,8 @@ from .prompts import (
 )
 from .provider import JsonModelProvider, ProviderResult, create_provider, _json_system_prompt
 from .render import render_memory_conflict, render_plan, render_review
-from .retrieval import HybridRetriever
+from .retrieval import HybridRetriever, lexical_counter
+from .utils import same_acceptance_version, same_review_version, post_commit_pending
 from .narrative_memory import event_history, event_patch_gaps, event_time_evidence
 from .review_rubric import EVIDENCE_POLICY_VERSION, GRADE_CREDIT, REQUIRED, SCORING_VERSION, UNRESOLVED_RELATIONS, WEIGHTS, anchored_comparisons, review_quality_weights, score_review
 from .story_promises import packet_ending_contract
@@ -136,6 +138,20 @@ _active_batch_operation = active_batch_context
 REVIEW_EVIDENCE_POLICY = "evidence-v2"
 
 
+def _core_review_passed(report: ReviewReport) -> bool:
+    """正文复用和接受共享同一组必要检查，质量参考分不抵消硬问题。"""
+    seen = set()
+    for item in report.assessments:
+        if item.criterion not in REQUIRED:
+            continue
+        if (item.criterion in seen or item.status != "met"
+                or item.evidence_relation in UNRESOLVED_RELATIONS or item.evidence_relation == "exclusive_conflict"):
+            return False
+        seen.add(item.criterion)
+    return len(seen) == len(REQUIRED) and not any(
+        item.severity in {"major", "blocking"} for item in report.findings)
+
+
 def _review_context_fingerprint(packet: ContextPacket) -> str:
     # A verdict produced by an older review policy must not bypass the new one.
     return content_hash(REVIEW_EVIDENCE_POLICY + "\n" + REVIEWER_SYSTEM + "\n" + packet.gate_material())
@@ -151,12 +167,14 @@ def _review_settings_fingerprint(settings: Settings) -> str:
 
 
 def _completed_review_settings_match(fingerprint: str | None, settings: Settings) -> bool:
-    """同一配置下已交付的审核可继续核证；本次升级只放行刚替换的两个内置默认值。"""
+    """只在核对已完成报告时兼容已知的旧默认布局，恢复中的请求仍按原配置快照。"""
     if fingerprint == _review_settings_fingerprint(settings):
         return True
-    # 比对整份原指纹。书稿、角色、用量与审核门禁仍逐项核证，未完成任务仍须原快照。
-    return (settings.retrieval_policy_version, settings.prompt_cache_layout_version) == (4, 29) and (
-        fingerprint == _review_settings_fingerprint(replace(settings, retrieval_policy_version=3, prompt_cache_layout_version=28)))
+    # 旧布局按当时成对使用的检索和排列版本还原，其他配置及所有版本门禁仍逐项比对。
+    previous = {(4, 29): [(3, 28)], (4, 30): [(4, 29), (3, 28)]}
+    return any(fingerprint == _review_settings_fingerprint(replace(settings,
+        retrieval_policy_version=retrieval, prompt_cache_layout_version=layout))
+        for retrieval, layout in previous.get((settings.retrieval_policy_version, settings.prompt_cache_layout_version), ()))
 
 
 def _saved_mode_response(project, scope, *, role, checks, system_prompt, user_prompt, output_model, settings, packet=None):
@@ -174,8 +192,7 @@ def _saved_mode_response(project, scope, *, role, checks, system_prompt, user_pr
     legacy_model = create_model("ModeCheckOutput", __base__=ModeCheckOutput, **legacy_fields)
     legacy_model.__doc__ = ModeCheckOutput.__doc__
     previous_fields = dict(legacy_fields)
-    primary = role == (check_owners_for_mode(scope.effective_collaboration_mode).get("general")
-        or check_owners_for_mode(scope.effective_collaboration_mode).get("logic_continuity"))
+    primary = role == primary_review_owner(check_owners_for_mode(scope.effective_collaboration_mode))
     if packet is not None and primary:
         requirements = mode_output_requirements(packet)
         if requirements["source_comparisons"]:
@@ -204,14 +221,15 @@ def _saved_mode_response(project, scope, *, role, checks, system_prompt, user_pr
                     or _review_prompt_without_work(old["user_prompt"]) != _review_prompt_without_work(user_prompt)):
                 continue
             for schema_hash, contract in contracts.items():
-                for legacy in (False, True):
+                # 新旧交付提醒分别按完整请求哈希匹配，不能让文案升级废掉旧付费结果。
+                for legacy, decision_guide in ((False, True), (False, False), (True, False)):
                     system = _json_system_prompt(system_prompt, contract, root_first=settings.is_mimo)
                     prompt = old["user_prompt"]
                     if settings.is_deepseek and settings.prompt_cache_layout_version >= 8:
                         system, prompt = _schema_tail_parts(system_prompt, system, prompt,
                             layout_version=settings.prompt_cache_layout_version)
                     messages = [{"role": "system", "content": system},
-                                {"role": "user", "content": _review_delivery_prompt(prompt, contract, legacy=legacy,
+                                {"role": "user", "content": _review_delivery_prompt(prompt, contract, legacy=legacy, decision_guide=decision_guide,
                                     layout_version=settings.prompt_cache_layout_version)}]
                     expected[content_hash(json.dumps(messages, ensure_ascii=False))] = (path, messages, schema_hash, messages[1]["content"])
         except (OSError, ValueError, TypeError, KeyError):
@@ -524,7 +542,7 @@ def _review_recovery_progress(recovery: dict[str, Any], *, candidate: ModeCheckO
         and {subject(gap) for gap in after} <= subjects)
 
 
-def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=False, source_layout=False, quote_layout=False, quote_bindings=False, body_quote_bindings=False, claim_quote_bindings=False, claim_source_bindings=False, focus_completion=False, compact_contract=False, focused_contract=False, focus_quote_floor=0):
+def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=False, source_layout=False, quote_layout=False, quote_bindings=False, body_quote_bindings=False, claim_quote_bindings=False, claim_source_bindings=False, focus_completion=False, compact_contract=False, focused_contract=False, focus_quote_floor=0, decision_recheck=False):
     """原责任角色只补缺失对照及无效引文，保留同版已核实判断和完整来源门禁。"""
     from pydantic import Field, create_model
     from .provider import _DraftFieldRepair
@@ -652,6 +670,9 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
     missing_sources = set()
     focus_quotes = False
     focus_details = False
+    # 按实际观察字段重新计算门禁，缺引文与明确判定偏离是不同的补核任务。
+    focus = getattr(output, "focus_observation", None)
+    alignment_gap = _review_focus_gate(focus, content) if focus_completion and focus is not None else ""
     prior_ids = {key for key in sources if packet.chapter_no > 1
         and key.startswith(("chapter:", "batch:")) and key.endswith(f"chapter:{packet.chapter_no - 1:05d}")}
     for gap in gaps:
@@ -706,6 +727,8 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
             if len(criteria) != 1:
                 return None
             assessment_gaps.setdefault(criteria[0], set()).add(match[1])
+        elif alignment_gap and gap == alignment_gap:
+            focus_details = True
         elif gap == "审核目标与变化的两处引文无法在当前正文分别定位。":
             # 只接管真实的引文定位缺口；目标、变化、规划关系与原结论不能由补引文请求改写。
             if _review_focus_problem(output.focus_observation, content) != gap:
@@ -752,6 +775,20 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
             semantic_comparisons.add(match[1])
         else:
             return None
+    # 评分与证据相互矛盾时，单改评分无法修正原来分错类的指控。逐槽核实，避免去重导致索引错位。
+    recheck = decision_recheck and isinstance(output, ModeCheckOutput) and any(
+        key in REQUIRED and "判断与证据一致性" in kinds for key, kinds in assessment_gaps.items())
+    rejected = {}
+    if recheck:
+        for index, claim in enumerate(output.findings):
+            if claim.severity not in {"major", "blocking"}:
+                continue
+            checked, _ = verify_review(ReviewReport(verdict="unknown", confidence=output.confidence,
+                summary=output.summary, findings=[claim]), content, packet)
+            if checked and checked[0].severity not in {"major", "blocking"}:
+                disputed_findings.add(index)
+                rejected[index] = ("表达或节奏类别只能支持普通意见，请核实有无实质冲突"
+                    if claim.category in {"style", "pacing"} else checked[0].verification_note)
     requested.update(semantic_comparisons)
     allowed_sources = {"book:requirements", "OUTLINE.md", "STORY_DETAIL.md", "RECENT_PLAN.md", *prior_ids, *missing_sources,
         *(key for key in sources if key.startswith(("task-goal:", "plan:chapter:")))}
@@ -767,6 +804,8 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
         # 没有本章职责的真实来源就不能缩成只读正文；保留原缺口而不猜规划。
         if not focus_sources:
             return None
+        if alignment_gap and AUTHOR_REQUIREMENT_SOURCE in sources:
+            focus_sources[AUTHOR_REQUIREMENT_SOURCE] = sources[AUTHOR_REQUIREMENT_SOURCE]
         paths.append(("focus_observation",))
     if missing_sources:
         # 来源读入后仍由原角色给出双方对照并决定是否仍缺资料，不能由代码清空待补项。
@@ -1028,6 +1067,11 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
     if assessment_gaps:
         fields["assessments"] = (list[ReviewAssessment], Field(min_length=len(output.assessments),
             max_length=len(output.assessments)))
+    if recheck and output.verdict != "unknown":
+        # 仅原审查人能重填受影响的总评。unknown 另走现有补核合同，避免重复声明字段。
+        for key in ("verdict", "confidence", "summary"):
+            fields[key] = (ModeCheckOutput.model_fields[key].annotation, Field())
+            paths.append((key,))
     if focus_details:
         fields["focus_observation"] = (type(output.focus_observation), Field())
     elif focus_quotes:
@@ -1099,6 +1143,15 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
         # 对照修引文和评定补归因共用一份原文，不在同一请求中把长规划全文再装一次。
         task["sources"].update(assessment_sources)
         task.update(assessments=original["assessments"], assessment_source_ids=sorted(assessment_sources))
+    if recheck:
+        from .review_rubric import REVIEW_DECISION_GUIDE
+        task["decision_recheck"] = {
+            "original_verdict": output.verdict, "original_summary": output.summary,
+            "rejected_claims_by_index": rejected, "required": REQUIRED,
+            "instruction": REVIEW_DECISION_GUIDE + "依据复核后的完整报告给结论。存在已核实的硬问题用patch，"
+            "资料不足用unknown，必要检查均满足且无硬问题才可pass。不能通过改标签把普通建议升级成硬问题。"}
+        if not disputed_findings:
+            task["original_findings"] = original["findings"]
     if disputed_findings:
         task["sources"].update(finding_sources)
         task["original_findings"] = original["findings"]
@@ -1287,12 +1340,19 @@ def _source_comparison_repair(output, content, packet, gaps, *, exact_sources=Fa
            if assessment_gaps else "")
         + ("仅返回本次Schema要求的字段；未要求source_comparisons时不额外返回该字段。"
            "focus_observation只返回goal_evidence和change_evidence，分别逐字摘取支持原目标与原变化的两处不重叠连续原句；"
-           "保留原observed_goal、observed_change、plan_alignment、alignment_reason与审核结论，不替换声明来迁就引文。"
-           "找不到支持原声明的两处原句时，对应引文返回空字符串，保留待核，不编造或改写正文。"
+           + ("保留原observed_goal、observed_change、plan_alignment、alignment_reason，不替换声明来迁就引文。"
+              if recheck else "保留原observed_goal、observed_change、plan_alignment、alignment_reason与审核结论，不替换声明来迁就引文。")
+           + "找不到支持原声明的两处原句时，对应引文返回空字符串，保留待核，不编造或改写正文。"
            if focus_quotes else "")
-        + ("本次漏交的focus_observation须依据当前完整正文及本章职责单独补全：实际目标、实际变化、两处不重叠原句、规划关系及理由。"
-           "只补这段元信息，不改原verdict、评定、指控、记忆候选或正文；不因原报告说通过就编造支持。"
-           "无法由给出的来源说明时留空引文或使用unclear，交原完整门禁保持待核。"
+        + ("按完整正文、实际章节职责和当前作者要求重新核对 focus_observation。"
+           "区分作品允许的变化和有证据的偏离。若存在实质偏离，指出是哪项要求和哪处原文冲突，"
+           "在允许修订的指控与评定中给出可核验的依据和最小修订建议。若核对后属于误读，说明判断依据。"
+           "仅更新授权字段，不改正文或替代最终验收。缺乏依据就保留不确定。"
+           if focus_details and alignment_gap else
+           "本次漏交的focus_observation须依据当前完整正文及本章职责单独补全：实际目标、实际变化、两处不重叠原句、规划关系及理由。"
+           + ("该项仅补目标观察。另列的分歧按指定字段重核，不修改记忆候选或正文。"
+              if recheck else "只补这段元信息，不改原verdict、评定、指控、记忆候选或正文；不因原报告说通过就编造支持。")
+           + "无法由给出的来源说明时留空引文或使用unclear，交原完整门禁保持待核。"
            if focus_details else ""), prompt=prompt)
     if compact_contract:
         # 公共权限前段保持稳定；当次字段规则后置，不丢弃原合同中的任何限制。
@@ -1800,6 +1860,9 @@ def _review_prompt_without_work(prompt: str) -> str:
                 if not actions:
                     return ""
                 data["cases"] = actions
+                # 共享工具经历是跨任务滚动的耗时、用量和调用观察，不能参与书稿版本判等。
+                # 原输入和实际补核仍保留各自记录，具体恢复动作、作者要求和正史依据照常核对。
+                data.pop("shared_tool_experience", None)
             return match[1] + json_dumps(data, indent=None) + "\n\n"
         except (ValueError, AttributeError):
             return match[0]
@@ -1859,7 +1922,8 @@ def _restore_review_settings_index(packet: ContextPacket, original: dict[str, An
 
 
 def _restore_bound_review_selection(project: InkFlowProject, packet: ContextPacket, original: dict[str, Any],
-                                    prompt: str, *, role: str, checks: list[str], snapshot_hash: str
+                                    prompt: str, *, role: str, checks: list[str], snapshot_hash: str,
+                                    review_id: int | None = None
                                     ) -> tuple[ContextPacket, str, dict[str, Any]] | None:
     """同一原审查续接时恢复被新增待办改变的 F/F0 整条选择；不忽略来源或语义差异。"""
     from math import isfinite
@@ -1967,7 +2031,25 @@ def _restore_bound_review_selection(project: InkFlowProject, packet: ContextPack
     summaries = {int(item["chapter_no"]): item for item in project.db.accepted_chapters()} if any(
         item.get("source_type") == "chapter_summary" for item in verification_hits) else {}
     accepted_sources: dict[int, tuple[dict[str, Any], str | None]] = {}
+    # 软检索名次不是证据身份。仅在原选择有知识页时，按相同角色与章边界重取可见来源；
+    # 严格比较投影中的原句、来源、版本和认识性质，不允许用同名资料或相似片段替代。
+    knowledge = {}
+    if any(hit.get("source_type") == "knowledge_page" for hit in verification_hits):
+        from .retrieval import HybridRetriever
+        from .retrieval_lifecycle import consolidate_candidates
+        retriever = HybridRetriever(project, knowledge_rag=True)
+        available = retriever._candidates(role=role, chapter_no=packet.chapter_no, chapter_version=None)
+        eligible, _, _ = retriever._merge_candidates([row for row in available if row["source_type"] == "knowledge_page"])
+        knowledge = {row["source_id"]: row for row in consolidate_candidates(eligible)[0]}
     for hit in verification_hits:
+        if hit.get("source_type") == "knowledge_page":
+            entry = knowledge.get(hit.get("source_id"))
+            if (not entry or not entry.get("knowledge_source") or not entry.get("source_hash")
+                    or hit.get("source_fingerprint") != source_fingerprint(entry)
+                    or any(hit.get(key) != entry[key] for key in entry if key != "entities")
+                    or any(hit[key] != entry.get(key) for key in hit if key not in {"semantic_only", "score", "retrieval_reasons"})):
+                return None
+            continue
         number = hit.get("chapter_no")
         if type(number) is not int or not 0 < number < packet.chapter_no:
             return None
@@ -2042,6 +2124,16 @@ def _restore_bound_review_selection(project: InkFlowProject, packet: ContextPack
     restored.sections = [replacements[item.key] if item.key in replacements else
         item.model_copy(update={"content": json_dumps(memory_value)}) if item.key == "MEMORY" else item
         for item in restored.sections]
+    # 同一份报告合并后新生成的恢复经验不能反过来改变这份报告的初始输入。
+    # 只去掉绑定本次报告编号的自反馈；其他动作和硬资料仍在末尾逐字核验。
+    if review_id is not None:
+        for section in restored.sections:
+            if section.key == "RECOVERY" and not section.hard:
+                guidance = json.loads(section.content)
+                if isinstance(guidance, dict) and isinstance(guidance.get("cases"), list):
+                    guidance["cases"] = [case for case in guidance["cases"] if not (isinstance(case, dict)
+                        and case.get("kind") == "review_recovery" and case.get("review_id") == review_id)]
+                    section.content = json_dumps(guidance)
     # 这里只复用原已付费输入；若随后需要补核，其请求仍走原预算适配和全部门禁。
     restored.estimated_tokens += sum(estimate_tokens(replacements[item.key].model_content())
         + estimate_tokens(", ".join(replacements[item.key].source_ids)) - estimate_tokens(item.model_content())
@@ -2127,6 +2219,17 @@ def _saved_length_reference_requested(message: str) -> bool:
     return not (re.search(r"(?:不要|不得|不准|不允许|禁止|无需)\s*$", prefix)
         or any(prefix.count(left) > prefix.count(right) for left, right in (("“", "”"), ("「", "」"), ("『", "』")))
         or prefix.count('"') % 2)
+
+
+def _require_review_draft(project: InkFlowProject, expected: dict[str, Any]) -> None:
+    """追加审查费用前先核待审稿身份。最终写回仍须核对全部审查来源。"""
+    number = expected["chapter_no"]
+    current = project.db.get_chapter(number)
+    if current and current["status"] == "discarded":
+        raise ReviewDraftChanged(f"第 {number} 章草稿已丢弃，旧审查作废。请按当前规划重新写本章。")
+    if (not current or current["status"] != "draft"
+            or any(current[key] != expected[key] for key in ("version", "content_hash", "path"))):
+        raise ReviewDraftChanged(f"第 {number} 章待审版本已变化，旧审查作废。请核对当前版本后继续。")
 
 
 class InkFlowEngine:
@@ -2245,7 +2348,7 @@ class InkFlowEngine:
         count = sum(len(collection.get("records", [])) for collection in payload.get("collections", []))
         scope = active_task_settings.get()
         owners = check_owners_for_mode(scope.effective_collaboration_mode if scope else "everyday")
-        closure = len(ending_requirements(packet)) if role == (owners.get("general") or owners.get("logic_continuity")) else 0
+        closure = len(ending_requirements(packet)) if role == primary_review_owner(owners) else 0
         return self.settings.effective_output_tokens(self.settings.generation_output_budget(
             role, 8_000 + 350 * count + 450 * closure, self.settings.thinking_for(role)), role)
 
@@ -3151,8 +3254,9 @@ class InkFlowEngine:
             temporary, restore = [], []
             for number in range(max(start_chapter_no, boundary + 1), end_chapter_no + 1):
                 card = project.db.get_chapter_card(number)
-                if project.db.get_chapter(number):
-                    # 已有稿件保留原始依据。批次走到该章时再核对，前面的章节可以先做。
+                existing = project.db.get_chapter(number)
+                if existing and existing["status"] != "discarded":
+                    # 保留在用稿件的依据。已丢弃的版本只留历史，不能阻止新稿取得章节卡。
                     continue
                 out_of_window = window_end is not None and number > window_end
                 if card and current and not out_of_window:
@@ -5041,7 +5145,11 @@ class InkFlowEngine:
             if not card:
                 raise ValidationGateError(f"缺少第 {chapter_no} 章章节卡。")
             source_fingerprint = self._writer_source_fingerprint(project, chapter_no)
-            creative_lens = _creative_lens(chapter_no)
+            # 先固定写回时核对的来源，再检查准备期间是否恢复了旧稿，避免覆盖新文件。
+            if retry_expected_state is not None and chapter_retry_state(project, chapter_no) != retry_expected_state:
+                raise ReviewDraftChanged(f"第 {chapter_no} 章在准备期间已变化，已保留当前文件，请核对后继续。")
+            # 从当前章节卡获取表达上的可选方向，章号只用于定位，不决定叙事手法。
+            creative_lens = _creative_lens(card)
             task = (
                 f"创作第 {chapter_no} 章。用户补充：{instruction or '无'}\n"
                 f"本章章节卡目标有效字符约 {int(card['target_words'])}，允许范围 "
@@ -5049,8 +5157,8 @@ class InkFlowEngine:
                 f"{int(int(card['target_words']) * (1 + self.settings.chapter_length_tolerance))}；"
                 "有效字符只计汉字、英文字母和数字，标题、标点及空白不计，不能按含标点的总字符数估算。"
                 "交稿前必须把正文写到该范围内，不能用提纲、说明或重复标题代替正文。\n"
-                f"本章创意镜头软建议：{creative_lens}。只有在不违背正史、章节卡和人物动机时采用；"
-                "它用于改变信息呈现方式，不得凭空增加事件。\n"
+                f"{_draft_length_guidance(card)}\n"
+                f"表达建议仅供选择，服从本书风格、事实和作者要求。{creative_lens}\n"
                 "创作说明的statement写解释，quote只能复制当前正文一处连续原句，不能填概述或拼合多句；无原句支持的设想标future或unknown。"
             )
             packet = self._context_builder(project, "writer").build(
@@ -5080,7 +5188,7 @@ class InkFlowEngine:
             writer_prompt = packet.to_model_prompt() + self._continuity_anchor(
                 project, chapter_no, json_dumps(card) + "\n" + instruction
             )
-            writer_prompt += "\n连续写作先核对前章已经完成的行动和时间，不把已发生的登记、见面、报信或取得证据再次写成首次发生，不复演前章整场对白。若章节卡的核心行动已由正史完成，应从该结果后的新选择、代价或后果推进，并在同次创作说明中解释衔接调整；未来规划不能覆盖已发生事实。\n"
+            writer_prompt += "\n连续写作先核对前章已经完成的行动和时间，区分已经发生的事件、不同视角的回望与本章将发生的变化，避免无意复演。若章节卡的核心行动已由正史完成，应从该结果后的新选择、代价或后果推进，并在同次创作说明中解释衔接调整；未来规划不能覆盖已发生事实。\n"
             if not reference:
                 from .promise_workers import promise_guidance
                 writer_prompt += await promise_guidance(self, project, packet, chapter_no, trace)
@@ -5825,9 +5933,13 @@ class InkFlowEngine:
         if project.db.pending_plan_revision(chapter_no):
             return None
         chapter = project.db.get_chapter(chapter_no)
+        if not chapter or chapter["status"] != "draft":
+            return None
         record = project.db.latest_review_record(chapter_no)
+        if not same_review_version(chapter, record) or record["report"].verdict != "pass":
+            return None
         card = project.db.get_chapter_card(chapter_no)
-        if not chapter or chapter["status"] != "draft" or not record or not card:
+        if not card:
             return None
         report = record["report"]
         if report.writer_notes_hash != notes_hash(version_notes(project, chapter_no)):
@@ -5837,29 +5949,19 @@ class InkFlowEngine:
         bundle = record.get("mode_bundle") or {}
         settings_match = (scope and bundle.get("snapshot_hash") == scope.snapshot_hash) or _completed_review_settings_match(
             bundle.get("settings_fingerprint"), scope.settings if scope else self.settings)
-        if bundle.get("mode") != mode or not bundle.get("snapshot_hash") or not settings_match:
-            return None
         owners = check_owners_for_mode(mode)
-        coverage = {item.get("check_id"): item for item in bundle.get("coverage", []) if isinstance(item, dict)}
-        if any(coverage.get(check_id, {}).get("owner") != role or coverage.get(check_id, {}).get("status") != "passed"
-               for check_id, role in owners.items()):
+        if not settings_match or not coverage_passed(bundle, mode, owners):
             return None
         if not self._review_story_source_matches(project, chapter_no, record, self._writer_source_fingerprint(project, chapter_no)):
             return None
         if instruction.strip() and report.instruction_hash != content_hash(instruction.strip()):
             return None
-        if (record["chapter_version"] != int(chapter["version"])
-                or report.verdict != "pass"
-                or report.scoring_version != SCORING_VERSION
+        if (report.scoring_version != SCORING_VERSION
                 or report.evidence_policy_version != EVIDENCE_POLICY_VERSION
                 or _recovered_sources_changed(project, report.evidence_recovery)):
             return None
         # 收稿取决于主审核心结论，不用普通质量分反复否定已完成的正文。
-        if (any(sum(item.criterion == name for item in report.assessments) != 1
-                or not any(item.criterion == name and item.status == "met"
-                    and item.evidence_relation not in UNRESOLVED_RELATIONS | {"exclusive_conflict"}
-                    for item in report.assessments) for name in REQUIRED)
-                or any(item.severity in {"major", "blocking"} for item in report.findings)):
+        if not _core_review_passed(report):
             return None
         content = (project.root / chapter["path"]).read_text(encoding="utf-8")
         if not report.source_hash or report.source_hash != content_hash(content):
@@ -5872,7 +5974,7 @@ class InkFlowEngine:
         )
         if any(item.severity in {"major", "blocking"} for item in findings):
             return None
-        focus_owner = owners.get("general") or owners.get("logic_continuity")
+        focus_owner = primary_review_owner(owners)
         packet = self._context_builder(project, focus_owner).build(
             chapter_no, f"第 {chapter_no} 章{focus_owner}限定检查。{instruction}", mode="review",
             protected_input=content, provisional_chapters=provisional_chapters,
@@ -5945,8 +6047,7 @@ class InkFlowEngine:
             reviewed = self.current_pass_review(project, chapter_no, provisional_chapters=provisional_chapters, instruction=instruction)
             current = project.db.get_chapter(chapter_no)
             latest = project.db.latest_review_record(chapter_no)
-            has_current_report = bool(current and latest and latest["chapter_version"] == current["version"]
-                and latest["report"].source_hash == current["content_hash"])
+            has_current_report = same_review_version(current, latest)
             scope = active_task_settings.get()
             if (reviewed is None and has_current_report and scope and revisions < recovery["limit"]
                     and resume_review_id in {None, latest["id"]}
@@ -6066,11 +6167,8 @@ class InkFlowEngine:
                     continue
                 if reviewed["verdict"] == "unknown" and not grounded_repairs and (reviewed.get("auto_pass_gate") in {"unfocused", "low_confidence", "source_comparison"}
                         or reviewed.get("evidence_recovery", {}).get("attempted")):
-                    reason = (
-                        f"第 {chapter_no} 章正文未因审查自报分数或跑题而自动改写。"
-                        f"{reviewed.get('summary', '')} 已完成允许范围内的自动检索与复核；"
-                        "尚缺的必要来源或解释保留在断点中，补齐来源后可从审查节点续做，不要求重写整章。"
-                    )
+                    # 用本版审查摘要说明真实缺口，不再把所有停顿猜成缺来源或跑题。
+                    reason = reviewed.get("summary") or f"第 {chapter_no} 章审核尚未完成，请查看审核页的待核项。"
                     trace.finish(status="waiting", summary=reason)
                     return {**reviewed, "status": "needs_input", "reason": reason,
                             "stop_reason": reason,
@@ -6227,8 +6325,7 @@ class InkFlowEngine:
         """Record observed repair effects, independently of the Writer's explanation."""
         scope, runtime = active_task_settings.get(), active_runtime.get()
         chapter, review = project.db.get_chapter(chapter_no), project.db.latest_review_record(chapter_no)
-        current = bool(chapter and review and review["chapter_version"] == chapter["version"]
-                       and review["report"].source_hash == chapter["content_hash"])
+        current = same_review_version(chapter, review)
         verified = bool(not unchanged and current and self.current_pass_review(project, chapter_no, instruction=instruction, provisional_chapters=provisional_chapters) is not None)
         repair_findings = targeted_findings if targeted_findings is not None else (before["report"].findings if before else [])
         old_keys = _finding_evidence_keys(repair_findings)
@@ -6348,6 +6445,8 @@ class InkFlowEngine:
                     or expected.get("content_hash") != chapter["content_hash"]):
                 raise ValidationGateError("正文已更新，本次后台转正史已暂停。请查看新版本后重新选择变为正史；已有稿件保留。")
             card = project.db.get_chapter_card(chapter_no)
+            if chapter and chapter["status"] == "discarded":
+                raise ReviewDraftChanged(f"第 {chapter_no} 章草稿已丢弃，无法审查旧稿。请按当前规划重新写本章。")
             if not chapter or chapter["status"] != "draft" or not card:
                 raise ValidationGateError(f"第 {chapter_no} 章缺少待审草稿或章节卡。")
             plan_revision = project.db.pending_plan_revision(chapter_no)
@@ -6439,10 +6538,14 @@ class InkFlowEngine:
                     metadata=settings_source_revalidation)
 
             prepared_packets = {}
+            # 不跨任务存留原文；各角色仍独立选材和核证，只复用相同文本的分词计数。
+            review_terms = lexical_counter()
 
             def build_role_packet(role: str, notes: Any) -> ContextPacket:
                 """在线程内编译固定说明版本的角色资料与补读依据，不发模型请求。"""
-                packet = self._context_builder(project, role).build(
+                builder = self._context_builder(project, role)
+                builder.retriever.term_counts = review_terms
+                packet = builder.build(
                     chapter_no, f"第 {chapter_no} 章{role}限定检查。{instruction}", mode="review",
                     protected_input=content + notes_prompt(notes), provisional_chapters=provisional_chapters,
                     checks=tuple(name for name, owner in owners.items() if owner == role),
@@ -6476,7 +6579,7 @@ class InkFlowEngine:
                 packets[role] = packet
                 from .review_verifier import mode_output_model, mode_output_requirements
                 criteria = assessment_criteria_for_role(mode, role)
-                output_model = mode_output_model(packet, primary=role == (owners.get("general") or owners.get("logic_continuity")), criteria=criteria)
+                output_model = mode_output_model(packet, primary=role == primary_review_owner(owners), criteria=criteria)
                 user_prompt = (
                     packet.to_model_prompt() + "\n\n# 当前正文\n" + content
                     + "\n\n# 唯一分配给你的检查项\n" + json_dumps(checks)
@@ -6503,7 +6606,7 @@ class InkFlowEngine:
                             "reference_evidence 逐字摘上面的用户当前要求，evidence 逐字摘本章对应正文。"
                             "这个编号不能证明剧情事实或支持 canon_conflict。")
                 ending_prompt = ""
-                if role == (owners.get("general") or owners.get("logic_continuity")) and (ending := ending_requirements(packet)):
+                if role == primary_review_owner(owners) and (ending := ending_requirements(packet)):
                     ending_prompt = (
                         "\n\n# 终章主线逐项核对\n" + json_dumps(ending)
                         + "\n每项填写 ending_checks，核对前文实际提出的主要问题、已写结果与明确留白。"
@@ -6514,10 +6617,10 @@ class InkFlowEngine:
                         "尚未读到可能兑现的正史资料时标 needs_evidence，并列具体补读来源。"
                         "专项约束只用来判断结尾目标，不能证明过去的事件。")
                     user_prompt += ending_prompt
-                inherited_reply = source_recoveries.get(owners.get("general") or owners.get("logic_continuity"), {}).get("writer_note_clarification", {})
+                inherited_reply = source_recoveries.get(primary_review_owner(owners), {}).get("writer_note_clarification", {})
                 if inherited_reply:
                     user_prompt += "\n\n# 主审已取得的Writer短答（仍须核验，不作正史证据）\n" + json_dumps(inherited_reply)
-                if role != (owners.get("general") or owners.get("logic_continuity")):
+                if role != primary_review_owner(owners):
                     user_prompt += "\n你不是主审，writer_note_questions必须为空；归类问题修候选，缺历史资料用source_queries。"
                 if role in {"editor", "reviewer"}:
                     user_prompt += (
@@ -6545,7 +6648,7 @@ class InkFlowEngine:
                     "新人物、新事件不必已在正史出现；同姓或职业差异不是身份同一的证明。"
                     "被语义核验判为 not_blocking 的指控，若无新的双方证据，不再当作必需项失败。"
                 )
-                if role == (owners.get("general") or owners.get("logic_continuity")):
+                if role == primary_review_owner(owners):
                     user_prompt += "\n\n# 本次必须覆盖的原文与设定条目\n" + json_dumps(mode_output_requirements(packet))
                 if role == owners["memory"]:
                     from .prompts import MEMORY_OUTPUT_PREFLIGHT
@@ -6640,7 +6743,7 @@ class InkFlowEngine:
                             if input_bound and not same_bundle and item["role"] == role:
                                 # 新增待办可能改变同一任务原本已付费读取的软证据；只恢复逐条实证的原选择。
                                 restored = _restore_bound_review_selection(project, packet, old, user_prompt,
-                                    role=role, checks=checks, snapshot_hash=scope.snapshot_hash)
+                                    role=role, checks=checks, snapshot_hash=scope.snapshot_hash, review_id=resume_record["id"])
                                 if restored is not None:
                                     packet, user_prompt, restored_retrieval_proof = restored
                                     packets[role] = packet
@@ -6709,7 +6812,7 @@ class InkFlowEngine:
                                 added_token_limit=self.settings.input_estimate_budget(SOURCE_RECOVERY_TOKEN_LIMIT),
                                 hard_token_limit=self.settings.input_estimate_budget(role_hard_limit - 2_000))
                             current_gaps = _review_evidence_gaps(candidate, content, local_packet,
-                                primary=role == (owners.get("general") or owners.get("logic_continuity")),
+                                primary=role == primary_review_owner(owners),
                                 memory_required=role == owners["memory"], source_boundary=chapter_no)
                             if current_gaps:
                                 # 已跑过补核不等于证据已闭合；复用也按当前统一门禁重新判定，原审计不覆盖。
@@ -6717,7 +6820,7 @@ class InkFlowEngine:
                                 recovery = {**recovery, "remaining_gaps": current_gaps}
                                 packet = local_packet
                             local = _locally_repair_review_candidate(project, item, candidate, content, local_packet,
-                                primary=role == (owners.get("general") or owners.get("logic_continuity")),
+                                primary=role == primary_review_owner(owners),
                                 memory_required=role == owners["memory"], source_boundary=chapter_no)
                             if local is not None:
                                 candidate, recovery = local
@@ -6756,8 +6859,8 @@ class InkFlowEngine:
                             recheck_purpose = "writer_notes:" + notes_hash(writer_notes) if note_resume["notes_recheck_node"] else "evidence"
                             recheck_limit = 1 if note_resume["notes_recheck_node"] else 2
                             candidate, packet, recovery = await self._recover_review_evidence(
-                                project, candidate, content, packet, trace, agent_role=role,
-                                system_prompt=systems[role], primary=role == (owners.get("general") or owners.get("logic_continuity")),
+                                project, candidate, content, packet, trace, agent_role=role, expected_draft=chapter,
+                                system_prompt=systems[role], primary=role == primary_review_owner(owners),
                                 role_instruction=json_dumps({"checks": checks, "memory_owner": owners["memory"],
                                     "user_instruction": instruction, "mode": mode}),
                                 writer_note_retry_authorization=writer_note_retry_authorization,
@@ -6916,8 +7019,8 @@ class InkFlowEngine:
                             # 此处只传预约来源；映射、来源或预算预检查失败不算新的模型补核。
                             # 真正预约留到有可发送输入且没有可复用返回时，原计数仍原样保留。
                             candidate, packet, recovery = await self._recover_review_evidence(
-                                project, candidate, content, packet, trace, agent_role=role,
-                                system_prompt=systems[role], primary=role == (owners.get("general") or owners.get("logic_continuity")),
+                                project, candidate, content, packet, trace, agent_role=role, expected_draft=chapter,
+                                system_prompt=systems[role], primary=role == primary_review_owner(owners),
                                 role_instruction=json_dumps({"checks": checks, "memory_owner": owners["memory"],
                                     "user_instruction": instruction, "mode": mode, "writer_clarification": inherited_reply}),
                                 writer_note_retry_authorization=writer_note_retry_authorization,
@@ -6988,7 +7091,7 @@ class InkFlowEngine:
                                 if (original is not None and original.verdict == "pass"
                                         and original.model_copy(update={"verdict": "unknown"}) == decoded
                                         and not _review_evidence_gaps(original, content, packet,
-                                            primary=role == (owners.get("general") or owners.get("logic_continuity")),
+                                            primary=role == primary_review_owner(owners),
                                             memory_required=role == owners["memory"], source_boundary=chapter_no)):
                                     candidate = original
                                     recovery = {**recovery, "status": "rechecked", "remaining_gaps": [],
@@ -7011,6 +7114,7 @@ class InkFlowEngine:
                             artifact_ids[role] = item["artifact_id"]
                             return candidate
                 if self._review_source_fingerprint(project, chapter_no) != source_fingerprint:
+                    _require_review_draft(project, chapter)
                     raise ValidationGateError("审查请求前正文或审查依据已变化。")
                 if resume_review_id is not None and role in resume_bundle.get("candidate_artifact_ids", {}):
                     # 已完成的角色只有原件复用或定向补核两条路径，证明不足不能回退成新整包调用。
@@ -7083,6 +7187,8 @@ class InkFlowEngine:
                         timeout_seconds=120, thinking=not self.settings.is_deepseek,
                         agent_role=role, thinking_purpose=review_thinking_purpose, thinking_instruction=instruction,
                     )
+                # 等模型返回期间作者可能丢弃了草稿。先核对，再决定是否追问或补读。
+                _require_review_draft(project, chapter)
                 candidate = ModeCheckOutput.model_validate(result.data)
                 reused_memory = None
                 if role == owners["memory"] and candidate.verdict == "pass" and candidate.memory_patch is None:
@@ -7129,13 +7235,13 @@ class InkFlowEngine:
                     recovery = {"attempted": True, "preference_conflicts": True, "status": "waiting_user"}
                 else:
                     candidate, packet, recovery = await self._recover_review_evidence(
-                        project, candidate, content, packet, trace, agent_role=role,
-                        system_prompt=systems[role], primary=(role == (owners.get("general") or owners.get("logic_continuity"))),
+                        project, candidate, content, packet, trace, agent_role=role, expected_draft=chapter,
+                        system_prompt=systems[role], primary=(role == primary_review_owner(owners)),
                         role_instruction=json_dumps({"checks": checks, "memory_owner": owners["memory"],
                             "user_instruction": instruction, "mode": mode, "writer_clarification": inherited_reply}),
                         writer_note_retry_authorization=writer_note_retry_authorization,
                         additional_gaps=(("长正文分段细查：按自然段分为开端、中段、结尾，逐段检查人物、时间和因果衔接；保留已核实证据，不把片段缺省当全文缺失。",)
-                            if role == (owners.get("general") or owners.get("logic_continuity"))
+                            if role == primary_review_owner(owners)
                             and _content_char_count(content) > 8000 and self.settings.thinking_policy_version >= 2 else ()),
                         thinking_instruction=recovery_instruction,
                     )
@@ -7163,6 +7269,7 @@ class InkFlowEngine:
                         recovery["writer_notes_hash"] = notes_hash(current_notes)
                         atomic_write_text(trace.run_dir / f"source-recovery-{role}.json", json_dumps(recovery))
                     if self._review_source_fingerprint(project, chapter_no) != source_fingerprint:
+                        _require_review_draft(project, chapter)
                         raise ValidationGateError("审查结果返回时正文或审查依据已变化；迟到结果未写回。")
                     if _recovered_sources_changed(project, recovery):
                         raise ValidationGateError("专项补读来源已变化；未保存过期结果。")
@@ -7214,7 +7321,7 @@ class InkFlowEngine:
             role_verdicts: dict[str, str] = {}
             checked_by_role: dict[str, list[ReviewFinding]] = {}
             focus_problems: dict[str, str] = {}
-            focus_owner = owners.get("general") or owners.get("logic_continuity")
+            focus_owner = primary_review_owner(owners)
 
             async def verify_role(role: str, output: ModeCheckOutput) -> None:
                 """先核实原角色指控，再确定该角色是否完成；原始报告保留，不以自报结论安排记忆。"""
@@ -7782,6 +7889,7 @@ class InkFlowEngine:
         memory_grant: dict[str, Any] | None = None,
         candidate_recheck: dict[str, Any] | None = None,
         writer_notes_override: dict[str, Any] | None = None,
+        expected_draft: dict[str, Any] | None = None,
     ) -> tuple[Any, ContextPacket, dict[str, Any]]:
         """同责任角色限次补读和补核，先恢复来源链，不能用缺资料的报告指挥Writer改稿。"""
         from pydantic import ValidationError, create_model, model_validator
@@ -7934,6 +8042,8 @@ class InkFlowEngine:
                 clarification = {**answer, "artifact_id": answer_id, "reused": True}
                 recovery["writer_note_clarification"] = clarification
         if note_questions and not question_recheck:
+            if expected_draft is not None:
+                _require_review_draft(project, expected_draft)
             clarification = await self._clarify_writer_notes(project, notes, note_questions, content, packet, trace,
                 retry_authorization=writer_note_retry_authorization)
             recovery["writer_note_clarification"] = clarification
@@ -8064,6 +8174,9 @@ class InkFlowEngine:
         body_quote_bindings = quote_bindings and not (prior_recovery.get("status") == "repair_failed"
             and prior_recovery.get("source_comparison_contract_version", 1) <= 5)
         focus_completion = self.settings.prompt_cache_layout_version >= 15
+        # 新请求和已经完整返回但缺口仍在的报告可用新合同。未收齐的旧请求仍按原合同核账。
+        decision_recheck = (not prior_recovery.get("model_request_attempted")
+            or prior_recovery.get("status") == "remaining_gaps" or prior_recovery.get("decision_recheck") is True)
         focused_contract = (prior_recovery.get("source_comparison_contract_version", 0) >= 11 or question_recheck
             or bool(note_questions and clarification.get("status") == "answered"))
         compact_contract = prior_recovery.get("source_comparison_contract_version", 0) >= 10 or focused_contract
@@ -8072,17 +8185,21 @@ class InkFlowEngine:
                 source_layout=True, quote_layout=quote_layout, quote_bindings=quote_bindings,
                 body_quote_bindings=body_quote_bindings, claim_quote_bindings=True, claim_source_bindings=True,
                 focus_completion=focus_completion, compact_contract=compact_contract, focused_contract=focused_contract,
-                focus_quote_floor=8 if focused_contract else 0))
+                focus_quote_floor=8 if focused_contract else 0, decision_recheck=decision_recheck))
         if comparison_repair is None and note_repair is None and notes_ready and not detail_pass:
             # 旧合同无法表达的条件字段改走窄槽补核；未发请求前换方法，不重交完整报告。
             comparison_repair = _source_comparison_repair(output, content, packet, gaps, exact_sources=True,
                 source_layout=True, quote_layout=True, quote_bindings=True, body_quote_bindings=True,
                 claim_quote_bindings=True, claim_source_bindings=True, focus_completion=focus_completion,
-                compact_contract=True, focused_contract=True, focus_quote_floor=8)
+                compact_contract=True, focused_contract=True, focus_quote_floor=8, decision_recheck=decision_recheck)
             if comparison_repair is not None:
                 focused_contract = compact_contract = True
         if comparison_repair is not None and note_repair is None:
-            provided_choices = json.loads(comparison_repair.prompt).get("quote_choices") if quote_layout else None
+            contract_data = json.loads(comparison_repair.prompt)
+            if "decision_recheck" in contract_data:
+                recovery["decision_recheck"] = True
+                recovery["verdict_recheck"] = True
+            provided_choices = contract_data.get("quote_choices") if quote_layout else None
             recovery["source_comparison_contract_version"] = (12 if focused_contract else 10 if compact_contract else
                 9 if provided_choices is not None and body_quote_bindings and focus_completion else
                 8 if provided_choices is not None and body_quote_bindings else
@@ -8199,12 +8316,14 @@ class InkFlowEngine:
                     and prior_recovery.get("closed_validation_failure") is False):
                 raise ProviderError("原补核请求尚不能证明完整结束，先核对原返回与发送账目，未自动重发。")
             if (not saved and comparison_repair is not None and note_repair is None
-                    and not compact_contract and body_quote_bindings and focus_completion):
+                    and not compact_contract and body_quote_bindings and focus_completion
+                    and not (output.verdict == "unknown" and recovery.get("verdict_recheck"))):
+                # 已追加待核总评时，重建基础合同会丢掉这些必填字段；保留原先准备好的完整窄请求。
                 # 先寻找旧合同的已付费返回；只有尚无结果的请求才改用共享编号，避免重复付费。
                 compact = _source_comparison_repair(output, content, packet, gaps, exact_sources=True,
                     source_layout=True, quote_layout=True, quote_bindings=True, body_quote_bindings=True,
                     claim_quote_bindings=True, claim_source_bindings=True, focus_completion=True,
-                    compact_contract=True)
+                    compact_contract=True, decision_recheck=decision_recheck)
                 if compact is not None:
                     if note_questions:
                         compact.prompt += "\n\n# 同版Writer已完成的说明短答（待你核对，不是正史）\n" + json_dumps(clarification["reply"])
@@ -8225,6 +8344,9 @@ class InkFlowEngine:
                     recovery["saved_partial_response"] = saved[1]
                     trace.record("review.source_recovery.fields", "started", "保留原返回有效字段，只补坏槽和缺项",
                         metadata=saved[1])
+                # 补读或短答可能耗时，预约补核次数前再核一次。独立批次保留自身的来源检查。
+                if expected_draft is not None:
+                    _require_review_draft(project, expected_draft)
                 if candidate_recheck:
                     grant = candidate_recheck.get("grant")
                     reserved = project.db.get_metadata(grant["counter_key"]) if grant else None
@@ -9459,14 +9581,15 @@ class InkFlowEngine:
                 # 任务明确授权本章兑现的情节要实际发生；改稿时一并控制篇幅，避免加段后再盲目删减。
                 user_prompt += (
                     f"\n请用必要的场景替换完成本章目标。修改后的完整正文有效字数须在{lower_bound}～{upper_bound}之间。"
-                    "优先替换重复的待查与解释段，给已有角色一个符合能力的核实行动和能读到的结果，保留有效的前后文。")
+                    "按照作者目标判断应当补足、删减还是后移内容。保留已成立的前后文，只在问题段落内处理缺口。"
+                    "如果明确要求停在某个节点，补足该节点之前的过程，不能为篇幅提前兑现后续安排。")
             if not approved_copyedit:
                 user_prompt += self._continuity_anchor(project, chapter_no, current_draft + "\n" + instruction)
             revision_system = LOCAL_REVISER_SYSTEM if local_only else REVISER_SYSTEM
             if fulfill_author_goal:
                 revision_system = revision_system.replace("不改变人物选择、章节功能、伏笔或后续秘密。",
-                    "当次作者或终章专项要求兑现的结果可以通过本章新发生的行动、证词或核验写出；"
-                    "原有证据不足只说明角色需要在本章核实，不能把应兑现的目标延至后章。"
+                    "当前明确授权的结果应在指定范围内呈现，允许选择符合本书规则、视角和节奏的表达方式。"
+                    "区分本章应完成的目标和留给以后展开的内容，不用单一事件类型套用所有要求。"
                     "不得篡改已接受正史、捏造已有来源原句或改动未授权的伏笔。")
             revision_limit = self.settings.max_output_tokens
             if local_only:
@@ -9968,8 +10091,7 @@ class InkFlowEngine:
                     raise ValidationGateError("待提交补丁与已确认预览不一致，请重新预览。")
                 return candidate, binding
             receipt = project.db.get_metadata(f"workflow_accept:{scope.task_id}:{chapter_no}", {}) if scope else {}
-            if (chapter and chapter["status"] == "accepted" and receipt
-                    and chapter["version"] == receipt["version"] and chapter["content_hash"] == receipt["content_hash"]):
+            if same_acceptance_version(chapter, receipt):
                 committed = True
                 if _preview_artifact_id:
                     async with project_write_lock(project.root):
@@ -10032,13 +10154,9 @@ class InkFlowEngine:
             bundle = review_record.get("mode_bundle") or {}
             mode = scope.effective_collaboration_mode if scope else "everyday"
             owners = check_owners_for_mode(mode)
-            coverage = {item.get("check_id"): item for item in bundle.get("coverage", []) if isinstance(item, dict)}
-            if (bundle.get("mode") != mode or not bundle.get("snapshot_hash")
+            if (not coverage_passed(bundle, mode, owners)
                     or (scope and bundle.get("snapshot_hash") != scope.snapshot_hash
-                        and not _completed_review_settings_match(bundle.get("settings_fingerprint"), scope.settings))
-                    or any(coverage.get(check_id, {}).get("owner") != role
-                           or coverage.get(check_id, {}).get("status") != "passed"
-                           for check_id, role in owners.items())):
+                        and not _completed_review_settings_match(bundle.get("settings_fingerprint"), scope.settings))):
                 raise ValidationGateError("当前任务的必要检查、配置或来源未完整覆盖；请补审受影响的节点。")
             if review.verdict != "pass":
                 raise ValidationGateError("审查尚未通过，不能跳过未解决检查。")
@@ -10049,15 +10167,12 @@ class InkFlowEngine:
             if _recovered_sources_changed(project, review.evidence_recovery):
                 raise ValidationGateError("审查补读的前章版本已变化，必须重新核对当前来源后提交。")
             # 与当前通过报告复用保持同一核心门禁，不能仅靠pass标签或质量分提交正文。
-            if (any(sum(item.criterion == name for item in review.assessments) != 1
-                    or not any(item.criterion == name and item.status == "met"
-                        and item.evidence_relation not in UNRESOLVED_RELATIONS | {"exclusive_conflict"}
-                        for item in review.assessments) for name in REQUIRED)
-                    or any(item.severity in {"major", "blocking"} for item in review.findings)):
+            if not _core_review_passed(review):
                 raise ValidationGateError("主审核心检查尚未完成或存在实证硬问题，不能提交正史。")
             draft_path = project.root / chapter["path"]
             content = draft_path.read_text(encoding="utf-8")
-            if content_hash(content) != chapter["content_hash"]:
+            draft_hash = content_hash(content)
+            if draft_hash != chapter["content_hash"]:
                 raise ValidationGateError("草稿文件与已记录的版本不一致；请保存当前改稿并重新审查，墨流没有覆盖它。")
             card = project.db.get_chapter_card(chapter_no)
             if not card:
@@ -10080,7 +10195,7 @@ class InkFlowEngine:
                 "验收前已重新核对审查结论、字数与确定性格式门禁",
                 metadata=current_metrics,
             )
-            if review.source_hash and review.source_hash != content_hash(content):
+            if review.source_hash and review.source_hash != draft_hash:
                 raise ValidationGateError("正文与审查时的内容不一致，必须重新审查。")
             comparisons = review.source_comparisons
             if (not any(item.source_id in {"OUTLINE.md", "STORY_DETAIL.md", "RECENT_PLAN.md"}
@@ -10113,7 +10228,7 @@ class InkFlowEngine:
                 if gaps:
                     raise ValidationGateError("终章仍需取得当前正文的收束依据，不能接受：" + "、".join(gaps))
             if review.context_fingerprint and _provisional_batch_id is None:
-                current_packet = self._context_builder(project, owners.get("general") or owners.get("logic_continuity")).build(
+                current_packet = self._context_builder(project, primary_review_owner(owners)).build(
                     chapter_no,
                     f"审查第 {chapter_no} 章草稿",
                     mode="review",
@@ -10359,10 +10474,7 @@ class InkFlowEngine:
                     intent=TerminalIntent(action="accept", chapter_no=chapter_no, authorization="approved",
                         requested_outcome="补齐原接受任务本地收尾", visible_reason="原正史已提交，仅续接收尾").model_dump(mode="json") if committed else None,
                     run_id=runtime.run_id if runtime else trace.run_id, status="waiting_condition")
-            if (committed and current and current["status"] == "accepted"
-                    and current["version"] == receipt.get("version")
-                    and current["content_hash"] == receipt.get("content_hash")
-                    and current["path"] == receipt.get("path")):
+            if committed and same_acceptance_version(current, receipt) and current["path"] == receipt.get("path"):
                 projection = "pending"
                 try:
                     path = project.resolve_user_path(current["path"])
@@ -12041,7 +12153,7 @@ class InkFlowEngine:
                     metadata={"trace_id": result["trace_id"]},
                 )
 
-            unfinished = [item for item in accepted if item.get("post_commit_status") == "waiting_condition"]
+            unfinished = [item for item in accepted if post_commit_pending(item)]
             if partial:
                 await self._save_batch_manifest_async(project, manifest)
                 reply = (f"第 {numbers[0]}—{numbers[-1]} 章已按原通过结果进入正史，正文与记忆已提交。"
@@ -12646,7 +12758,7 @@ class InkFlowEngine:
         consume_steering: Callable[[], Awaitable[list[str]]] | None = None,
         resume_review_id: int | None = None,
     ) -> dict[str, Any]:
-        """逐章调用原写作、审核与接受服务；原报告只在当前同版草稿续核一次。"""
+        """逐章写作、审查与接受。已丢弃的版本不再送审，续写仍受原目标和预算约束。"""
 
         if target_characters is None and target_chapter_no is None:
             raise ValidationGateError("长跑必须指定正史字符目标或结束章节号。")
@@ -12698,6 +12810,18 @@ class InkFlowEngine:
             if run_status in {"gate_stop", "waiting_user", "waiting_condition", "interrupted"}:
                 # 范围起点用于授权；恢复与界面使用真正停止的章。
                 current["stopped_at_chapter"] = chapter_no
+                # 以实际接收清单计数，不能用最新章号代替数量，不能把草稿算成已完成。
+                if target_chapter_no is not None:
+                    done = sum(1 for n in project.db.chapter_numbers_by_status("accepted")
+                               if 1 <= n <= target_chapter_no)
+                    progress = f"前 {target_chapter_no} 章已接受 {done} 章，尚有 {target_chapter_no - done} 章未接受。"
+                else:
+                    remaining = max(0, target_characters - current["accepted_characters"])
+                    progress = f"已接受 {current['accepted_characters']} 个有效字符，距目标还差 {remaining} 个。"
+                draft = project.db.get_chapter(chapter_no)
+                if draft and draft["status"] == "draft":
+                    progress += f"第 {chapter_no} 章已保留第 {draft['version']} 版草稿。"
+                detail = current["detail"] = progress + "\n\n" + detail
             atomic_write_text(progress_path, _render_long_run_progress(project.project_id, current))
             if target_chapter_no is not None and first_chapter <= target_chapter_no:
                 trace.record("long_run.progress", run_status, detail, metadata={
@@ -12712,6 +12836,9 @@ class InkFlowEngine:
             f"目标为{target_label}",
             metadata={"max_revision_rounds": max_revision_rounds},
         )
+        # 同章只自动替补一次。连续丢弃表明可能在调整创作方向，不能与作者反复抢写。
+        rewritten: set[int] = set()
+        invalidated: tuple[int, int] | None = None
         snapshot("running", "长跑协调器已启动")
         try:
             while True:
@@ -12722,7 +12849,11 @@ class InkFlowEngine:
                 )
                 reached_chapter = target_chapter_no is not None and latest_accepted >= target_chapter_no
                 if reached_characters or reached_chapter:
+                    # 结果在多层调度时外层状态可能统一为 completed，直接返回有实际计数的公开回执。
                     result = snapshot("target_reached", f"已达到终点：{target_label}")
+                    result["reply"] = (f"已完成写作目标。全书已接受 {result['accepted_chapters']} 章，"
+                        f"共 {result['accepted_characters']} 个有效字符。最新收稿为第 {result['latest_accepted_chapter']} 章。"
+                        "伏笔索引和知识整理进度可在后台任务中查看。")
                     trace.finish(summary="长跑目标已达到")
                     return result
 
@@ -12739,10 +12870,31 @@ class InkFlowEngine:
 
                 # 写作入口按当前章核对前文，缺小纲时准备临时目标；终点由原任务指定。
                 chapter = project.db.get_chapter(chapter_no)
-                if chapter is None:
-                    trace.record("long_run.writer", "started", f"正在写第 {chapter_no} 章",
-                        metadata={"chapter_no": chapter_no})
-                    written = await self.write_chapter(project.root, chapter_no, instruction)
+                discarded = bool(chapter and chapter["status"] == "discarded")
+                # 重新读取指令时若作者已恢复或替换稿件，不能接着上一次丢弃事件处理新版本。
+                if invalidated is not None:
+                    if not discarded or invalidated != (chapter_no, chapter["version"]):
+                        raise ReviewDraftChanged("原稿失效后章节状态再次改变，已保留当前版本，请核对后继续。")
+                    invalidated = None
+                if chapter is None or discarded:
+                    # 断点只授权核对原稿；不能把一次指定的复核变成写新稿。
+                    if resume_review_id is not None:
+                        raise ReviewDraftChanged(f"第 {chapter_no} 章原待审稿已失效，请按当前版本重新安排。")
+                    expected = None
+                    if discarded:
+                        if chapter_no in rewritten:
+                            raise ReviewDraftChanged(f"第 {chapter_no} 章新稿再次被丢弃，已暂停。请说明新的写作方向后继续。")
+                        expected = chapter_retry_state(project, chapter_no)
+                        record = expected["record"]
+                        if (not record or record["status"] != "discarded" or record["version"] != chapter["version"]
+                                or expected["files"]):
+                            raise ReviewDraftChanged(f"第 {chapter_no} 章已有文件或状态已变，未覆盖。请先核对当前版本。")
+                        rewritten.add(chapter_no)
+                    trace.record("long_run.writer", "started",
+                        f"第 {chapter_no} 章旧稿已丢弃，正在按当前规划重写" if discarded else f"正在写第 {chapter_no} 章",
+                        metadata={"chapter_no": chapter_no, "rewrite": discarded})
+                    written = await self.write_chapter(project.root, chapter_no, instruction,
+                        retry_expected_state=expected)
                     events.append(
                         {
                             "event": "draft_written",
@@ -12763,13 +12915,27 @@ class InkFlowEngine:
                             and (report.get("mode_bundle") or {}).get("snapshot_hash") == scope.snapshot_hash):
                         resume_review_id = report["id"]
 
+                # 只记录已落盘的版本。续接时区分沿用原稿与本轮新增，不把草稿算作已接受。
+                trace.record("long_run.writer", "completed",
+                    f"第 {chapter_no} 章草稿已保存" if chapter is None or discarded else f"沿用第 {chapter_no} 章现稿，按当前来源核对",
+                    metadata={"chapter_no": chapter_no, "reused": chapter is not None and not discarded})
                 trace.record("long_run.review", "started", f"正在审查第 {chapter_no} 章现稿",
                     metadata={"chapter_no": chapter_no})
-                reviewed = await self.review_and_repair(
-                    project.root, chapter_no, instruction=instruction,
-                    max_revision_rounds=max_revision_rounds,
-                    **({"resume_review_id":resume_review_id} if resume_review_id is not None else {}),
-                )
+                try:
+                    reviewed = await self.review_and_repair(
+                        project.root, chapter_no, instruction=instruction,
+                        max_revision_rounds=max_revision_rounds,
+                        **({"resume_review_id":resume_review_id} if resume_review_id is not None else {}),
+                    )
+                except ReviewDraftChanged:
+                    # 作者改稿时保护新版本。只有明确丢弃且仍有写作目标时才回到章首，重新接收中途指令。
+                    current = project.db.get_chapter(chapter_no)
+                    if not current or current["status"] != "discarded" or resume_review_id is not None:
+                        raise
+                    invalidated = (chapter_no, current["version"])
+                    events.append({"event": "review_invalidated", "chapter_no": chapter_no, "version": current["version"]})
+                    snapshot("running", f"第 {chapter_no} 章旧稿已丢弃，旧审查作废，重新核对写作条件。")
+                    continue
                 # 原报告仅适用于当前草稿；后续章不携带本章的补核选择或旧报告身份。
                 resume_review_id = None
                 instruction = re.sub(r"\n作者已选择补核审核依据：第\d+章，正文[0-9a-f]{64}$", "", instruction)
@@ -12791,6 +12957,8 @@ class InkFlowEngine:
                     trace.finish(status="waiting" if waiting else "failed", summary=reason)
                     return {**result, **{key: reviewed[key] for key in ("recovery_node", "recovery_attempts",
                         "recovery_exhausted", "next_action") if key in reviewed}}
+                trace.record("long_run.review", "completed", f"第 {chapter_no} 章现稿已通过本次审查，等待提交核对。",
+                    metadata={"chapter_no": chapter_no})
                 trace.record("long_run.accept", "started", f"正在核对第 {chapter_no} 章的正式提交与记忆",
                     metadata={"chapter_no": chapter_no})
                 accepted = await self.accept_chapter(project.root, chapter_no, force=False)
@@ -12808,9 +12976,12 @@ class InkFlowEngine:
                     result = snapshot("waiting_condition", reason)
                     trace.finish(status="waiting_condition", summary=reason)
                     return {**result, "result": accepted, "next_action": accepted.get("next_action")}
-                if accepted.get("post_commit_status") == "waiting_condition":
+                if post_commit_pending(accepted):
                     # 同版正文和记忆已可供后章使用，附属设定或检查点留在各自待办。
                     trace.record("long_run.accept", "warning", f"第 {chapter_no} 章已入正史，附属记录待核",
+                        metadata={"chapter_no": chapter_no})
+                else:
+                    trace.record("long_run.accept", "completed", f"第 {chapter_no} 章已接收。",
                         metadata={"chapter_no": chapter_no})
                 snapshot("running", f"第 {chapter_no} 章已进入正史")
         except asyncio.CancelledError:
@@ -12885,18 +13056,26 @@ class InkFlowEngine:
         return CheckpointService(project).recover_interrupted()
 
 
-def _creative_lens(chapter_no: int) -> str:
-    lenses = (
-        "让误解先成立一小段，再用人物行动暴露代价",
-        "用一个可触碰的物件承载信息变化，避免旁白解释",
-        "让旁观者的现实压力迫使人物更早作出选择",
-        "把关键消息延迟到人物已经付出小代价之后",
-        "给予人物一次局部成功，但让成功改变下一步风险",
-        "利用空间限制改变对话权力，而非单纯增加冲突",
-        "让关系中的旧承诺与当前目标发生短暂拉扯",
-        "从异常日常细节进入冲突，结尾保留可追踪余韵",
-    )
-    return lenses[(chapter_no - 1) % len(lenses)]
+def _creative_lens(card: dict[str, Any]) -> str:
+    """按章节实际承担的叙事功能提供选择，不规定题材、开场手法或固定情绪曲线。"""
+    cues = ["从当前视角能感知的变化里选取叙述重点，让开场与收束服务本章作用。"]
+    if card.get("payoff"):
+        cues.append("对本章到期的承诺，让前文铺垫产生读者能辨认的结果和影响。")
+    if card.get("foreshadow_advance"):
+        cues.append("对尚在铺垫的线索，选择符合当前认知的呈现方式，给后续保留解释空间。")
+    if card.get("withholding_boundary"):
+        cues.append("按卡片的信息边界区分读者可见、人物已知与仍需保留的内容。")
+    return "".join(cues)
+
+
+def _draft_length_guidance(card: dict[str, Any]) -> str:
+    """以本次章节目标提示场景展开量。均值只辅助估算，不作为段落数、场景数或验收门槛。"""
+    target = int(card["target_words"])
+    scenes = len(card.get("scenes") or [])
+    sizing = (f"现有{scenes}个场景，均摊约{round(target / scenes)}个有效字，仅作工作量参考。"
+              if scenes > 1 else "")
+    return (sizing + "按叙事重心分配篇幅，详略可以悬殊。写到收尾前回看本章是否展开充分，"
+            "偏短时补足关键时刻的过程和后果，避免复述、增设无关支线或挪用后章剧情。")
 
 
 def _render_long_run_progress(project_id: str, state: dict[str, Any]) -> str:
@@ -13811,7 +13990,7 @@ def _saved_partial_mode_candidate(
                     _seen=_seen | {item["artifact_id"]})
             owners = check_owners_for_mode(scope.effective_collaboration_mode)
             local = (_locally_repair_review_candidate(project, parent, parent_output, content, packet,
-                primary=item["role"] == (owners.get("general") or owners.get("logic_continuity")),
+                primary=item["role"] == primary_review_owner(owners),
                 memory_required=item["role"] == owners["memory"], source_boundary=packet.chapter_no) if restored else None)
             if (not restored or not local or local[0] != candidate
                     or local[1].get("local_quote_repairs") != recovery.get("local_quote_repairs")):
@@ -13827,7 +14006,7 @@ def _saved_partial_mode_candidate(
             owners = check_owners_for_mode(scope.effective_collaboration_mode)
             previous_output = type(candidate).model_validate(previous["output"], context={"model_generation": True})
             original_gaps = _review_evidence_gaps(previous_output, content, packet,
-                primary=item["role"] == (owners.get("general") or owners.get("logic_continuity")),
+                primary=item["role"] == primary_review_owner(owners),
                 memory_required=item["role"] == owners["memory"], source_boundary=packet.chapter_no)
         if (old_recovery.get("status") not in {"context_budget_exhausted", "repair_failed", "narrow_repair_unavailable", "remaining_gaps", "rechecked"}
                 or original_gaps != recovery.get("gaps")
@@ -13858,7 +14037,7 @@ def _saved_partial_mode_candidate(
             # 首轮partial没有父artifact；仍须先证明同任务完整原返回，再精确重建随后已付费补丁。
             owners = check_owners_for_mode(scope.effective_collaboration_mode)
             original_contract = mode_output_model(packet,
-                primary=item["role"] == (owners.get("general") or owners.get("logic_continuity")),
+                primary=item["role"] == primary_review_owner(owners),
                 criteria=assessment_criteria_for_role(scope.effective_collaboration_mode, item["role"]))
             restored = _saved_mode_response(project, scope, role=item["role"], checks=data["checks"],
                 system_prompt=systems[item["role"]], user_prompt=original_input["user_prompt"],
@@ -13893,7 +14072,8 @@ def _saved_partial_mode_candidate(
             focus_completion=recovery.get("source_comparison_contract_version", 1) >= 9,
             compact_contract=recovery.get("source_comparison_contract_version", 1) >= 10,
             focused_contract=recovery.get("source_comparison_contract_version", 1) >= 11,
-            focus_quote_floor=8 if recovery.get("source_comparison_contract_version", 1) >= 12 else 0)
+            focus_quote_floor=8 if recovery.get("source_comparison_contract_version", 1) >= 12 else 0,
+            decision_recheck=recovery.get("decision_recheck") is True)
         if repair is None or [list(path) for path in repair.paths] != recovery.get("repair_paths"):
             return None
         if recovery.get("repair_writer_reply_hash"):
@@ -13980,7 +14160,7 @@ def _saved_bound_recovery_pass(project, item, candidate, content, packet, *, sys
     # 存库候选会回落到基础类型；原请求仍按当时的分工及已读来源生成合同，不能拿基础Schema冒充。
     owners = check_owners_for_mode(scope.effective_collaboration_mode)
     contract = mode_output_model(packet,
-        primary=item["role"] == (owners.get("general") or owners.get("logic_continuity")),
+        primary=item["role"] == primary_review_owner(owners),
         criteria=assessment_criteria_for_role(scope.effective_collaboration_mode, item["role"]))
     schema_hash = content_hash(json_dumps(_generation_schema(contract)))
     from .provider import _schema_tail_parts
@@ -14916,10 +15096,11 @@ def _located_draft_patch_model(model, source: str, *, length_bounds: tuple[int, 
             actual = effective_character_count(patched)
             low, high = length_bounds
             if not low <= actual <= high:
-                needed = f"还需压缩至少 {actual - high} 字" if actual > high else f"需保留至少 {low - actual} 字"
+                needed = f"还需压缩至少 {actual - high} 字" if actual > high else f"还需增加至少 {low - actual} 字"
                 raise ValidationError.from_exception_data(model.__name__, [{
                     "type": "value_error", "loc": ("edits",), "input": [item.model_dump(mode="json") for item in patch.edits],
-                    "ctx": {"error": ValueError(f"应用补丁后有效字数 {actual}，范围 {low}～{high}；{needed}。"
+                    "ctx": {"merged_length": actual, "lower": low, "upper": high,
+                            "error": ValueError(f"应用补丁后有效字数 {actual}，范围 {low}～{high}；{needed}。"
                         "只补同一修改组，保留必要行动、证据和结尾。")}}])
         return patch
 

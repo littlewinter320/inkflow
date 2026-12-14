@@ -153,6 +153,9 @@ class NovelIdeaCandidate(BookBrief):
 
     concept_id: str = Field(min_length=1, max_length=40)
     opening_hook: str = Field(min_length=1)
+    # 分开展示近期回报和更大高潮，选择后才进入可编辑的故事前提。
+    first_payoff: str = Field(min_length=1)
+    stage_climax: str = Field(min_length=1)
     long_term_engine: str = Field(min_length=1)
     choice_note: str = Field(min_length=1)
 
@@ -518,7 +521,8 @@ class RollingChapterV2(PromiseAwareModel):
 
 
 class RollingPlanV2(PromiseAwareModel):
-    anchor_chapter: int = Field(ge=1)
+    # 0 只表示全书尚无已接受章节，实际章节号始终从 1 开始。
+    anchor_chapter: int = Field(ge=0)
     anchor_summary: str = Field(min_length=100, max_length=700)
     chapters: list[RollingChapterV2] = Field(min_length=1, max_length=50)
     promises: list[PromisePlan] = Field(default_factory=list, max_length=24)
@@ -844,6 +848,20 @@ class AcceptedContinuityPatch(StrictModel):
 
     edits: list[AcceptedContinuityLocalEdit] = Field(min_length=1, max_length=4)
     reason: str = Field(min_length=1, max_length=1_000)
+
+
+class PlanningTextEdit(AcceptedContinuityLocalEdit):
+    """原句限定一个文本字段。列表新增项单独传递，避免模型手写序列化边界。"""
+
+    insert_after: list[str] = Field(default_factory=list, max_length=16)
+
+
+class PlanningTextPatch(StrictModel):
+    """按候选的值修改文本，独立标识旧版原始 JSON 补丁与新版字段补丁。"""
+
+    format: Literal["text_fields"] = "text_fields"
+    edits: list[PlanningTextEdit] = Field(min_length=1, max_length=4)
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 class DraftRevisionEdit(AcceptedContinuityLocalEdit):
@@ -1810,6 +1828,10 @@ class ContextPacket(StrictModel):
                 book_order.update({"CSET-definitions": 6, "CSET-rules": 7})
             if current_layout or openai_layout:
                 book_order.update({"CSET-definitions": 5, "CSET-rules": 6})
+            if self.cache_layout_version >= 30:
+                # 先放书级硬要求、字段定义和规则，再放可能换卷或滚动重排的规划。来源身份仍跟随原节。
+                book_order = {"J": 0, "CSET-definitions": 1, "CSET-rules": 2,
+                              "B": 3, "O0": 4, "O1": 5, "O2": 6, "C0": 7}
             canon_order = ({"B": 0, "F": 1, "CSET": 2, "SET": 2} if stable_layout else
                            {"B": 0, "CSET": 1, "D": 2, "G": 3} if self.cache_policy == "deepseek" else
                            {"B": 0, "D": 1, "CSET": 2, "G": 3})
@@ -1827,20 +1849,24 @@ class ContextPacket(StrictModel):
                 # 同章补核时检索、诊断与待办容易变化，排到其余章节资料后；正文和来源逐字保留。
                 # 已回源完整正史若属于canon层仍沿原顺序，不把稳定全文移到动态章节卡后。
                 order = len(sections) + index
+            # 任意请求的临时资料都留在末尾。同级未显式标记的段落按原顺序，避免更改语义。
             return (scopes[section.cache_scope], order, index)
 
         return [section for _, section in sorted(enumerate(sections), key=priority)]
 
     def model_prompt_parts(self) -> tuple[str, str]:
-        """Compile reusable source scopes before current chapter/request material."""
+        """从当前版本现编，不跨可变数据包缓存已压缩的请求。"""
+        return self.render_prompt_parts([(section, section.model_content()) for section in self.model_sections()])
 
+    def render_prompt_parts(self, rendered: list[tuple[ContextSection, str]]) -> tuple[str, str]:
+        """状态页与实际请求共用逐字相同的组装规则，复用本次已渲染的段落。"""
         output = ["# 墨流编译上下文", ""]
         prefix = ""
-        for section in self.model_sections():
+        for section, text in rendered:
             if not prefix and section.cache_scope in {"chapter", "request"}:
                 prefix = "\n".join(output) + "\n"
                 output = []
-            output.extend([f"## {section.key}. {section.title}", "", section.model_content(), ""])
+            output.extend([f"## {section.key}. {section.title}", "", text, ""])
             if section.source_ids:
                 output.extend([f"来源：{', '.join(sorted(section.source_ids))}", ""])
         if not prefix:
@@ -1929,6 +1955,8 @@ class TaskTicket(UnifiedRoleModel):
     authorized_operations: list[str] = Field(default_factory=list)
     input_sources: list[str] = Field(default_factory=list)
     deliverables: list[str] = Field(default_factory=list)
+    # 仅宿主根据已授权的原话编排写前依赖，不给模型开放新增工具权限。
+    preparation: list[Literal["settings", "planning"]] = Field(default_factory=list)
     max_model_calls: int = Field(ge=0, le=100)
     max_tokens: int = Field(ge=0, le=1_000_000)
     max_discussion_rounds: int = Field(default=2, ge=0, le=4)

@@ -261,7 +261,9 @@ export function useWorkspaceLayout(area: RefObject<HTMLElement | null>, projectR
 }
 export type WorkspaceController = ReturnType<typeof useWorkspaceLayout>;
 
-export function ConversationSplit({ ratio, onRatioChange, overview, overviewSummary = "章节进度", children }: {
+/** 简短的续写进度按内容占高，批次明细仍支持拖动和键盘调节，不改变保存的分栏比例。 */
+export function ConversationSplit({ ratio, onRatioChange, overview, overviewSummary = "章节进度", compact = false, children }: {
+  compact?: boolean;
   ratio: number; onRatioChange: (ratio: number) => void; overview: ReactNode; overviewSummary?: string; children: ReactNode;
 }) {
   const id = useId();
@@ -299,14 +301,23 @@ export function ConversationSplit({ ratio, onRatioChange, overview, overviewSumm
     return () => window.removeEventListener("blur", cancel);
   }, []);
 
-  // Keep the message subtree mounted when an asynchronously loaded overview appears.
-  return <div className="conversation-split" ref={area} data-resizing={preview !== null}
-    style={{ gridTemplateRows: overview ? overviewExpanded ? `minmax(0, ${bounds.ratio}fr) ${conversationSplitterHeight}px minmax(0, ${1 - bounds.ratio}fr)` : "auto minmax(0, 1fr)" : "minmax(0, 1fr)" }}>
+  // 切到短卡时拖动手柄会卸载，丢弃尚未提交的拖动预览。
+  useLayoutEffect(() => {
+    if ((compact || !overview) && drag.current) cancel();
+  }, [compact, Boolean(overview)]);
+
+  // 进度异步出现时保持消息区挂载。窄窗换行后，短卡最多占可用高度的一半。
+  const resizable = Boolean(overview && overviewExpanded && !compact);
+  const rows = !overview ? "minmax(0, 1fr)"
+    : !overviewExpanded ? "auto minmax(0, 1fr)"
+    : compact ? "fit-content(50%) minmax(0, 1fr)"
+    : `minmax(0, ${bounds.ratio}fr) ${conversationSplitterHeight}px minmax(0, ${1 - bounds.ratio}fr)`;
+  return <div className="conversation-split" ref={area} data-resizing={preview !== null} style={{ gridTemplateRows: rows }}>
     {overview && <div id={`${id}-overview`} className="conversation-overview" data-expanded={overviewExpanded} role="region" aria-label="批次进度概览">
       <button type="button" className="conversation-overview-toggle" aria-expanded={overviewExpanded} aria-controls={`${id}-progress`} onClick={() => { cancel(); setOverviewExpanded(current => !current); }}><span>{overviewSummary}</span><small>{overviewExpanded ? "收起进度 ▴" : "展开进度 ▾"}</small></button>
       <div id={`${id}-progress`} className="conversation-overview-content" hidden={!overviewExpanded}>{overview}</div>
     </div>}
-    {overview && overviewExpanded && <div className="conversation-splitter" ref={separator} role="separator" tabIndex={0} aria-orientation="horizontal"
+    {resizable && <div className="conversation-splitter" ref={separator} role="separator" tabIndex={0} aria-orientation="horizontal"
       aria-label="调整批次概览和对话区的高度" aria-controls={`${id}-overview`}
       aria-valuemin={Math.round(bounds.minimum * 100)} aria-valuemax={Math.round(bounds.maximum * 100)}
       aria-valuenow={Math.round(bounds.ratio * 100)} aria-valuetext={`任务区 ${Math.round(bounds.ratio * 100)}%，消息区 ${Math.round((1 - bounds.ratio) * 100)}%`}

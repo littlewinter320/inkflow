@@ -68,7 +68,9 @@ def ensure_temporary_goals(project: InkFlowProject, chapters: list[int], instruc
         previous = temporary_goal_bundle(project, chapter_no)
         if previous is not None:
             continue
-        if chapter_no <= through or project.db.get_chapter(chapter_no):
+        # 丢弃记录保留旧版本号，不能代替在用稿件。事务内按同一条件再核一次。
+        existing = project.db.get_chapter(chapter_no)
+        if chapter_no <= through or (existing and existing["status"] != "discarded"):
             raise ValidationGateError(f"第 {chapter_no} 章已有稿件，须保留它原来的创作依据。")
         key = f"task-goal:{scope.task_id}:chapter:{chapter_no:05d}"
         bundle = _temporary_bundle(project, chapter_no, key, instruction, base, outline)
@@ -85,7 +87,7 @@ def ensure_temporary_goals(project: InkFlowProject, chapters: list[int], instruc
         if through != project.db.latest_accepted_chapter_no() or source != _sources(project, through):
             raise ValidationGateError("准备写作目标期间资料已变化，请按当前资料继续。")
         for chapter_no, key, raw, saved in goals:
-            if connection.execute("SELECT 1 FROM chapters WHERE chapter_no=?", (chapter_no,)).fetchone():
+            if connection.execute("SELECT 1 FROM chapters WHERE chapter_no=? AND status != 'discarded'", (chapter_no,)).fetchone():
                 raise ValidationGateError(f"第 {chapter_no} 章已有新稿件，原稿保留。")
             connection.execute("INSERT INTO metadata(key,value_json,updated_at) VALUES (?,?,?)",
                                (key, json_dumps(saved), utc_now()))

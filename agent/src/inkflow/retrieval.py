@@ -4,7 +4,10 @@ from __future__ import annotations
 from math import isfinite
 
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -24,14 +27,26 @@ _MODEL_CACHE: dict[str, Any] = {}
 # the durable source of truth and a changed source hash always misses safely.
 _VECTOR_CACHE: dict[tuple[str, str, str], list[float]] = {}
 _VECTOR_CACHE_LIMIT = 512
+_VECTOR_WRITE_LOCK = Lock()
 
 
-def load_reference_cards(project: InkFlowProject, limit: int | None = None) -> list[dict[str, Any]]:
-    """Read reusable expression references; source samples never enter model memory."""
+@dataclass(frozen=True)
+class RetrievalInputs:
+    """单次备料已读的公共原件。只在当前章、当前角色内传递，不缓存权限或检索结论。"""
+    chapter_no: int
+    role: str
+    genre: str
+    facts: list[dict]
+    thread_state: dict
+    preferences: list[dict]
+    references: list[dict]
+
+
+def reference_entries(project: InkFlowProject, limit: int | None = None) -> Iterator[tuple[int, dict]]:
+    """保留原文件序号，前六份中即使有坏文件也不补入排在其后的资料。"""
     paths = sorted((project.internal / "references" / "features").glob("*.json"),
                    key=lambda item: item.stat().st_mtime, reverse=True)
-    cards = []
-    for path in paths if limit is None else paths[:limit]:
+    for index, path in enumerate(paths if limit is None else paths[:limit]):
         try:
             text = path.read_text(encoding="utf-8")
             item = json.loads(text)
@@ -39,11 +54,15 @@ def load_reference_cards(project: InkFlowProject, limit: int | None = None) -> l
                 continue
             item.pop("sample_chapter_endings", None)
             item.pop("samples", None)
-            cards.append({**item, "authority": "reference_only", "source_path": str(path.relative_to(project.root)),
-                          "source_hash": content_hash(text), "reference_id": item.get("reference_id") or path.stem})
+            yield index, {**item, "authority": "reference_only", "source_path": str(path.relative_to(project.root)),
+                          "source_hash": content_hash(text), "reference_id": item.get("reference_id") or path.stem}
         except (OSError, ValueError):
             continue
-    return cards
+
+
+def load_reference_cards(project: InkFlowProject, limit: int | None = None) -> list[dict[str, Any]]:
+    """只返回按原顺序筛出的表达参考。"""
+    return [card for _, card in reference_entries(project, limit)]
 
 
 def _terms(text: str) -> list[str]:
@@ -53,6 +72,20 @@ def _terms(text: str) -> list[str]:
         terms.extend(run)
         terms.extend(run[index : index + 2] for index in range(len(run) - 1))
     return terms
+
+
+def lexical_counter():
+    """按完整文本复用词频，仅在本轮备料的生命周期内共享。长段落不驻留在缓存中。"""
+    @lru_cache(maxsize=512)
+    def short_counts(text: str) -> Counter[str]:
+        """调用方只读词频，语料统计、权重和排名仍按各自候选集合重算。"""
+        return Counter(_terms(text))
+
+    def counts(text: str) -> Counter[str]:
+        """限制条数及单条大小，避免多本书的历史全文累积到进程级缓存。"""
+        return short_counts(text) if len(text) <= 1024 else Counter(_terms(text))
+
+    return counts
 
 
 class HybridRetriever:
@@ -74,6 +107,7 @@ class HybridRetriever:
         self._embedding_cache_misses = 0
         self._knowledge_snapshot: dict[str, Any] = {}
         self.knowledge_rag = knowledge_rag
+        self.term_counts = lexical_counter()
 
     def retrieve(
         self,
@@ -86,16 +120,21 @@ class HybridRetriever:
         quality_preset: str | None = None,
         context_token_budget: int | None = None,
         foreshadow_query: str = "",
+        prepared: RetrievalInputs | None = None,
     ) -> list[dict[str, Any]]:
         """按权限与相关性召回；新任务按可用窗口选材，旧快照保留原数量策略。"""
         if context_token_budget is not None and (type(context_token_budget) is not int or context_token_budget < 1):
             raise ValueError("检索资料预算必须是正整数。")
+        if prepared and (prepared.chapter_no, prepared.role) != (chapter_no, role):
+            raise ValueError("检索备料与本次章节或角色不一致。")
+        preference_pool = prepared.preferences if prepared else self._preference_items()
+        genre = prepared.genre if prepared else self.project.db.get_brief().genre
         candidates = self._candidates(role=role, chapter_no=chapter_no, chapter_version=chapter_version,
-                                      queries=[query])
+                                      queries=[query], prepared=prepared, preferences=preference_pool)
         corpus_candidate_count = len(candidates)
         from .preferences import applicable_preferences
-        preferences = applicable_preferences(self._preference_items(), query,
-            {"chapter_no": chapter_no, "genre": self.project.db.get_brief().genre})
+        preferences = applicable_preferences(preference_pool, query,
+            {"chapter_no": chapter_no, "genre": genre})
         allowed_preferences = {item["preference_id"] for item in preferences}
         candidates = [item for item in candidates if item.get("source_type") != "user_preference"
                        or item["source_id"] in allowed_preferences]
@@ -103,8 +142,9 @@ class HybridRetriever:
         candidates, duplicates = consolidate_candidates(candidates)
         ambiguities = ambiguity_groups(candidates)
         fingerprints = {item["source_id"]: item["source_fingerprint"] for item in candidates}
+        text_hashes = {item["source_id"]: content_hash(item["title"] + "\n" + item["body"]) for item in candidates}
         maintenance = self.project.db.maintain_retrieval_cache(
-            {item["source_id"]: content_hash(item["title"] + "\n" + item["body"]) for item in candidates},
+            text_hashes,
             revision=content_hash(json.dumps(fingerprints, sort_keys=True)))
         exact, lexical, branches = self._local_branches(query, candidates)
         self._embedding_cache_hits = 0
@@ -127,7 +167,7 @@ class HybridRetriever:
         semantic = []
         if self.embedding_model:
             try:
-                semantic = self._semantic_ranking(query, candidates)
+                semantic = self._semantic_ranking(query, candidates, text_hashes)
             except (ImportError, OSError, RuntimeError, ValueError) as exc:
                 optional_failures.append({"channel": "semantic", "error_type": type(exc).__name__,
                     "reason": str(exc), "fallback": "exact_and_bm25"})
@@ -651,10 +691,11 @@ class HybridRetriever:
         return result
 
     def _accepted_source(self, chapter_no: int, *, before_chapter: int) -> dict[str, Any]:
-        row = self.project.db.get_chapter(chapter_no)
-        if chapter_no >= before_chapter or not row or row["status"] != "accepted":
+        """从同一行核对正文和版本；已越界的章节连内容也不读取。"""
+        row = self.project.db.get_chapter(chapter_no, include_content=True) if chapter_no < before_chapter else None
+        if not row or row["status"] != "accepted":
             raise ValueError("来源不属于本次章节边界内的已接受正文。")
-        text = self.project.db.canonical_chapter_content(chapter_no)
+        text = row.pop("content_text")
         if text is None:
             path = (self.project.root / row["path"]).resolve()
             text = path.read_text(encoding="utf-8") if path.is_relative_to(self.project.root.resolve()) else ""
@@ -668,8 +709,9 @@ class HybridRetriever:
 
     @staticmethod
     def _adaptive_top_k(query: str, corpus_size: int, factors: dict[str, int] | None = None) -> int:
-        complexity = len(set(_terms(query)))
+        """复用本次查询已统计的词项数，不改变自适应数量公式。"""
         values = factors or {}
+        complexity = values["query_terms"] if "query_terms" in values else len(set(_terms(query)))
         return max(4, min(40, 4 + int(math.log2(max(2, corpus_size))) + min(8, complexity // 6) + min(6, values.get("entity_count", 0) // 2) + min(6, values.get("open_thread_count", 0) // 2) + min(4, values.get("time_span", 0) // 20)))
 
     def recover_review_sources(self, queries: list[str], *, chapter_no: int, role: str = "reviewer") -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -681,8 +723,10 @@ class HybridRetriever:
         queries = list(dict.fromkeys(value.strip()[:160] for value in queries if value.strip()))[:4]
         if self.knowledge_rag and not queries:
             return [], {"queries": [], "searched_chapters": [], "matched_chapters": [], "reference_hits": []}
+        preference_pool = self._preference_items()
+        genre = self.project.db.get_brief().genre
         indexed = self._candidates(role=role, chapter_no=chapter_no, chapter_version=None,
-            queries=queries if self.knowledge_rag else (), recovery=True)
+            queries=queries if self.knowledge_rag else (), recovery=True, preferences=preference_pool)
         accepted = {source["chapter"]: source for source in self._knowledge_snapshot.get("sources", []) if source["state"] == "canon"}
         chapters: dict[int, dict[str, Any]] = {}
         candidates: list[dict[str, Any]] = []
@@ -730,8 +774,8 @@ class HybridRetriever:
         knowledge_matches: dict[int, list[str]] = {}
         from .preferences import applicable_preferences
         for query in queries:
-            preferences = applicable_preferences(self._preference_items(), query,
-                {"chapter_no": chapter_no, "genre": self.project.db.get_brief().genre})
+            preferences = applicable_preferences(preference_pool, query,
+                {"chapter_no": chapter_no, "genre": genre})
             allowed_preferences = {item["preference_id"] for item in preferences}
             eligible = [item for item in candidates if item["source_type"] != "user_preference"
                         or item["source_id"] in allowed_preferences]
@@ -787,11 +831,13 @@ class HybridRetriever:
         }
 
     def _candidates(self, *, role: str, chapter_no: int, chapter_version: int | None,
-                    queries: Sequence[str] = (), recovery: bool = False) -> list[dict[str, Any]]:
+                    preferences: list[dict] | None = None, queries: Sequence[str] = (), recovery: bool = False,
+                    prepared: RetrievalInputs | None = None) -> list[dict[str, Any]]:
         """汇总满足角色和章节边界的候选，供常规检索与审核补证共用。"""
         items: list[dict[str, Any]] = []
         self.source_gaps = []
-        for fact in self.project.db.facts_as_of(chapter_no - 1):
+        facts = prepared.facts if prepared else self.project.db.facts_as_of(chapter_no - 1)
+        for fact in facts:
             items.append({
                 "source_id": str(fact["fact_id"]), "source_type": "canon_fact",
                 "title": f"{fact['subject']} / {fact['predicate']}",
@@ -804,7 +850,11 @@ class HybridRetriever:
                 "event_time": fact.get("event_time"), "narrative_time": fact.get("narrative_time"),
                 "authority_rank": 2, "authority": "已验收正史", "entities": [str(fact["subject"])],
             })
-        thread_state = self.project.db.threads_state_as_of(chapter_no - 1)
+        # 补读会修改缺口标记和列表；不能污染编译器用于正式交接的原始记录。
+        thread_state = ({**prepared.thread_state,
+                         "coverage_gaps": [dict(gap) for gap in prepared.thread_state["coverage_gaps"]],
+                         "recovery_sources": list(prepared.thread_state["recovery_sources"])}
+                        if prepared else self.project.db.threads_state_as_of(chapter_no - 1))
         recovered_chapters = {int(item["chapter_no"]) for item in thread_state["recovery_sources"]}
         for gap in thread_state["coverage_gaps"]:
             number = int(gap["chapter_no"])
@@ -835,10 +885,8 @@ class HybridRetriever:
                 "source_hash": thread.get("source_hash"),
                 "authority_rank": 2, "authority": "已验收正史", "entities": _entities(str(thread["title"]) + str(thread["description"])),
             })
-        for chapter in self.project.db.accepted_chapters():
+        for chapter in self.project.db.accepted_chapters(before_chapter=chapter_no):
             number = int(chapter["chapter_no"])
-            if number >= chapter_no:
-                continue
             body = str(chapter.get("summary") or "").strip()
             rebuilt = self.project.db.rebuilt_chapter_summary(number) if chapter.get("summary_stale") else None
             if rebuilt:
@@ -877,7 +925,7 @@ class HybridRetriever:
                     "authority": "已接受正文派生摘要；必要时回源，不代替正文",
                     "entities": _entities(str(chapter["title"]) + body),
                 })
-        for preference in self._preference_items():
+        for preference in (preferences if preferences is not None else self._preference_items()):
             candidate = preference.get("status") == "candidate"
             hard = preference["strength"] == "hard" and not candidate
             body = f"范围：{preference['scope']}；层级：{preference.get('level', 'project')}；状态：{preference.get('status', 'active')}；{preference['text']}"
@@ -917,7 +965,7 @@ class HybridRetriever:
                 "epistemic_status": record["epistemic_status"], "status": record["status"],
                 "entities": _entities(record["title"] + body)})
         # ponytail: local reference files are scanned linearly; index only after measured large-library latency.
-        for reference in load_reference_cards(self.project):
+        for reference in (prepared.references if prepared else load_reference_cards(self.project)):
             body = json.dumps(reference, ensure_ascii=False)
             title = str(reference.get("title") or reference.get("name") or reference["reference_id"])
             items.append({"source_id": f"reference:{reference['reference_id']}", "source_type": "expression_reference",
@@ -1006,14 +1054,14 @@ class HybridRetriever:
 
     @staticmethod
     def _merge_candidates(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """仅同编号有多个候选时比对原文。跨编号合并另核时间、认知性质与来源。"""
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in candidates:
             groups.setdefault(str(item["source_id"]), []).append(item)
         merged, overlaps, conflicts = [], [], []
         for source_id, values in groups.items():
-            fingerprints = {(item.get("chapter_no"), item.get("version"), item.get("source_hash"),
-                             content_hash(str(item["body"])), item.get("identity")) for item in values}
-            if len(fingerprints) > 1:
+            if len(values) > 1 and len({(item.get("chapter_no"), item.get("version"), item.get("source_hash"),
+                    str(item["body"]), item.get("identity")) for item in values}) > 1:
                 conflicts.append({"source_id": source_id, "state": "conflict", "excluded": True,
                     "reason": "同一来源 ID 的正文内容、版本、哈希或权威身份不一致，交原责任角色核对。",
                     "sources": [{key: item.get(key) for key in ("source_type", "chapter_no", "version", "source_hash", "identity")}
@@ -1028,6 +1076,8 @@ class HybridRetriever:
         return merged, overlaps, conflicts
 
     def _local_branches(self, query: str, candidates: list[dict[str, Any]]) -> tuple[list[tuple[str, float]], list[tuple[str, float]], list[dict[str, Any]]]:
+        """各分支共享同一不可变查询词频，保留原分类、排序与错误诊断。"""
+        query_counts = self.term_counts(query)
         categories = ("facts", "threads", "story_settings", "knowledge", "expression", "preferences", "sources", "task")
         groups = {category: tuple(item for item in candidates if category in item["retrieval_uses"])
                   for category in categories}
@@ -1036,7 +1086,7 @@ class HybridRetriever:
             # threads. Database, embedding models and provider calls stay outside.
             try:
                 values = list(groups[category])
-                return category, self._exact_ranking(query, values), self._bm25_ranking(query, values), ""
+                return category, self._exact_ranking(query, values), self._bm25_ranking(query, values, query_counts), ""
             except (ValueError, TypeError, KeyError) as exc:
                 return category, [], [], str(exc)
         active = [category for category in categories if groups[category]]
@@ -1125,28 +1175,33 @@ class HybridRetriever:
                 result.append((item["source_id"], score))
         return sorted(result, key=lambda value: (-value[1], value[0]))
 
-    @staticmethod
-    def _bm25_ranking(query: str, candidates: list[dict[str, Any]]) -> list[tuple[str, float]]:
-        query_terms = Counter(_terms(query))
-        documents = [_terms(item["title"] + "\n" + item["body"]) for item in candidates]
-        if not query_terms or not any(documents):
+    def _bm25_ranking(self, query: str, candidates: list[dict[str, Any]],
+                      query_terms: Counter[str] | None = None) -> list[tuple[str, float]]:
+        """共享词频，不共享各分支的文档频率。按原查询顺序累加，保留浮点与同分排序。"""
+        if query_terms is None:
+            query_terms = self.term_counts(query)
+        if not query_terms or not candidates:
             return []
-        average = max(1.0, sum(map(len, documents)) / len(documents))
-        frequency = Counter(term for document in documents for term in set(document))
+        documents = [self.term_counts(item["title"] + "\n" + item["body"]) for item in candidates]
+        lengths = [counts.total() for counts in documents]
+        average = max(1.0, sum(lengths) / len(documents))
+        frequency = Counter(term for counts in documents for term in counts if term in query_terms)
+        inverse = {term: math.log(1 + (len(documents) - count + 0.5) / (count + 0.5))
+                   for term, count in frequency.items()}
         ranked = []
-        for item, document in zip(candidates, documents, strict=True):
-            counts, length, score = Counter(document), max(1, len(document)), 0.0
+        for item, counts, length in zip(candidates, documents, lengths, strict=True):
+            score = 0.0
             for term, repetitions in query_terms.items():
                 count = counts.get(term, 0)
-                if not count:
-                    continue
-                inverse = math.log(1 + (len(documents) - frequency[term] + 0.5) / (frequency[term] + 0.5))
-                score += repetitions * inverse * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * length / average))
+                if count:
+                    score += repetitions * inverse[term] * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * length / average))
             if score > 0:
                 ranked.append((item["source_id"], score))
         return sorted(ranked, key=lambda value: (-value[1], value[0]))
 
-    def _semantic_ranking(self, query: str, candidates: list[dict[str, Any]]) -> list[tuple[str, float]]:
+    def _semantic_ranking(self, query: str, candidates: list[dict[str, Any]],
+                          text_hashes: dict[str, str]) -> list[tuple[str, float]]:
+        """批量读取未命中的向量，同一模型下相同文本仅编码一次，保留每条来源及顺序。"""
         model = _cached_sentence_model(self.embedding_model)
         query_key = ("__query__", self.embedding_model, content_hash(query))
         query_vector = _VECTOR_CACHE.get(query_key)
@@ -1154,33 +1209,32 @@ class HybridRetriever:
             encoded_query = model.encode([query], normalize_embeddings=True)[0]
             query_vector = encoded_query.tolist() if hasattr(encoded_query, "tolist") else list(encoded_query)
             _remember_vector(query_key, query_vector)
-        vectors = []
-        missing_items = []
-        missing_texts = []
-        for item in candidates:
-            text = item["title"] + "\n" + item["body"]
-            source_hash = content_hash(text)
-            cache_key = (item["source_id"], self.embedding_model, source_hash)
-            cached = _VECTOR_CACHE.get(cache_key)
-            if cached is None:
-                cached = self.project.db.get_cached_embedding(item["source_id"], self.embedding_model, source_hash)
-                if cached is not None:
-                    _remember_vector(cache_key, cached)
-            if cached is None:
+        keys = [(item["source_id"], self.embedding_model, text_hashes[item["source_id"]]) for item in candidates]
+        vectors = [_VECTOR_CACHE.get(key) for key in keys]
+        missing = {key[0]: key[2] for key, vector in zip(keys, vectors, strict=True) if vector is None}
+        stored = self.project.db.cached_embeddings(self.embedding_model, missing)
+        pending: dict[str, list[int]] = {}
+        for index, (identity, _, _) in enumerate(keys):
+            if vectors[index] is None and identity in stored:
+                vectors[index] = stored[identity]
+                _remember_vector(keys[index], vectors[index])
+            if vectors[index] is None:
                 self._embedding_cache_misses += 1
-                vectors.append(None)
-                missing_items.append((len(vectors) - 1, item, source_hash))
-                missing_texts.append(text)
+                item = candidates[index]
+                pending.setdefault(item["title"] + "\n" + item["body"], []).append(index)
             else:
                 self._embedding_cache_hits += 1
-                vectors.append(cached)
-        if missing_texts:
-            encoded = model.encode(missing_texts, normalize_embeddings=True)
-            for (index, item, source_hash), vector in zip(missing_items, encoded, strict=True):
+        if pending:
+            encoded = model.encode(list(pending), normalize_embeddings=True)
+            writes = []
+            for indices, vector in zip(pending.values(), encoded, strict=True):
                 values = vector.tolist() if hasattr(vector, "tolist") else list(vector)
-                vectors[index] = values
-                self.project.db.cache_embedding(item["source_id"], self.embedding_model, source_hash, values)
-                _remember_vector((item["source_id"], self.embedding_model, source_hash), values)
+                for index in indices:
+                    vectors[index] = values
+                    writes.append((keys[index][0], keys[index][2], values))
+            self.project.db.cache_embeddings(self.embedding_model, writes)
+            for identity, digest, values in writes:
+                _remember_vector((identity, self.embedding_model, digest), values)
         return sorted(
             [(item["source_id"], float(sum(float(a) * float(b) for a, b in zip(query_vector, vector, strict=True)))) for item, vector in zip(candidates, vectors, strict=True)],
             key=lambda value: (-value[1], value[0]),
@@ -1262,9 +1316,8 @@ def _paragraph_excerpt(text: str, offset: int, *, max_chars: int = 5000, through
 def _remember_vector(key: tuple[str, str, str], vector: list[float]) -> None:
     """Store derived vectors with a bounded FIFO policy."""
 
-    if key in _VECTOR_CACHE:
+    # 仅保护并发淘汰和插入，不把数据库读取或模型推理放入临界区。
+    with _VECTOR_WRITE_LOCK:
+        if key not in _VECTOR_CACHE and len(_VECTOR_CACHE) >= _VECTOR_CACHE_LIMIT:
+            _VECTOR_CACHE.pop(next(iter(_VECTOR_CACHE)))
         _VECTOR_CACHE[key] = vector
-        return
-    if len(_VECTOR_CACHE) >= _VECTOR_CACHE_LIMIT:
-        _VECTOR_CACHE.pop(next(iter(_VECTOR_CACHE)))
-    _VECTOR_CACHE[key] = vector

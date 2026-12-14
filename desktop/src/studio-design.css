@@ -303,6 +303,7 @@ input, textarea, select { background: var(--bg); border-radius: 10px; }
 .batch-progress-milestones dt { color: var(--muted); font-size: 11px; line-height: 1.4; }
 .batch-progress-milestones dd { margin: 2px 0 0; color: var(--text); font-size: 17px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .batch-progress-milestones dd small { color: var(--muted); font-size: 12px; font-weight: 400; }
+.chapter-progress-detail { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .batch-progress-track { height: 4px; margin-top: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .batch-progress-track span { display: block; height: 100%; background: var(--accent); transition: width .25s ease; }
 .batch-progress-chapters { list-style: none; padding: 0 0 0 5px; margin: 12px 0 0; }

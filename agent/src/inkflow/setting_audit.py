@@ -96,7 +96,7 @@ async def audit_story_settings(engine, project, *, instruction, apply_correction
             metadata={"role": role, "source_count": len(sources), "output_budget": output_budget})
         result = await engine.provider.generate_json(system_prompt=(
             "你是当前设定审查责任角色。先阅读实际资料，主动比较书籍要求、正式规划和正文依据，不等待用户告诉你错误位置。"
-            "区分书籍要求、模板、具体设定参考与正史事实；空合集只报告尚未填写，不冒充审查通过，也不强行填满不必要的分类。"
+            "区分书籍要求、模板、具体设定参考与正史事实。空合集如实标明未填写。授权补充记录时按来源提出候选，缺证不编造。"
             "用户已明确改变的目标与过期规则冲突时，可在rule_corrections提出完整旧规则和完整新规则，保留其余未被取代的约束，"
             "每项给当前来源ID、连续原句及原因；不能仅凭模型偏好改规则或把规划假设当已发生事实。"
             "近期用户明确改过的目标优先于旧规则中的不可改写标签，不再次询问已确定选择；模型先前回复不等于用户批准。old_rule必须复制当前user_rules中完整的一条，new_rule只改过期部分、保留其他要求。"
@@ -107,6 +107,8 @@ async def audit_story_settings(engine, project, *, instruction, apply_correction
             "需要用户取舍的条目不能同时放入rule_corrections；无关疑问不能阻止其他有明确依据的修正。"
             "已有设定合集缺记录时，判断所给已接受正文中是否有值得持续追踪的对象；在setting_updates同次返回必要的首次建档或补充，每条有canonical来源章号和连续原句，epistemic_status用objective/belief/rumor。只提取已有文字，不凭空创造、不补满未知字段；已有同一对象复用record_id与expected_revision。没有有用资料就明确空缺。"
             "先检查字段归类：章数、卷数、字数和文风属于写作要求，不放入世界变化；世界变化只记录故事内已经发生的变化。发现归类问题时沿原条目修订号提出清空错误字段的候选，有据内容转到已有约束合集；没有相应合集则保留在书籍要求，不伪造世界内容。世界内法律、制度与能力边界必须说明适用范围、来源和例外，不推测未提及的法律条文。世界基础设定中的明确故事边界可从BOOK.md原句整理，epistemic_status=user_constraint、source_kind=planning、path=BOOK.md；用户约定不是已经发生的情节，不推测未写出的世界细节。"
+            "新书若明确要求补充记录，人物和世界都可从BOOK.md明确给定的初始条件中整理，引用连续原句，"
+            "epistemic_status=user_constraint、source_kind=planning、path=BOOK.md。可调整的剧情设想不得升格为硬约束。"
             "基础合集不要求所有字段填满：年代未说明，不代表已有背景、前提与边界都无法记录。缺什么字段就留空，只把有明确原句的部分保存。已有同名条目必须用其record_id和revision补充，不能当空合集再创建。"
             "summary和findings用自然中文解释具体问题和证据，不输出内部编号或长路径；不声称未执行的修改已完成。"),
             user_prompt=prompt + "\n报告保持精简：summary不超过400字，findings只列需处理的问题，不逐项复述正常情节。设定候选只填有用字段，每字段一两句，每条最多两处200字以内的连续原句；相同对象合并，不写重复长报告。",

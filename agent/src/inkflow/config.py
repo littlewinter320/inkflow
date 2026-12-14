@@ -376,7 +376,8 @@ class Settings:
     # v18首轮原文前置、索引后置；动态结构化资料只发送可逐字重建的标准JSON补丁。
     # v19在90%压力后等待自然边界整理；完整输入检查点与结果校验分开，补缺仅返回错误路径。
     # v20统一输入容量，保护写作承接原文，关键动态资料完整发送，并按失效资料占用整理历史。
-    prompt_cache_layout_version: int = 29
+    # v30按可用输入的80%和100%分级处理，局部整理保留首尾与完整依赖，旧任务继续原布局。
+    prompt_cache_layout_version: int = 30
     agent_thinking: dict[str, dict[str, str]] = field(default_factory=dict)
     context_soft_tokens: int = 256_000
     context_hard_tokens: int = 614_400
@@ -699,9 +700,9 @@ class Settings:
         retrieval_policy_version = value.get("retrieval_policy_version", 4)
         if type(retrieval_policy_version) is not int or retrieval_policy_version not in {1, 2, 3, 4}:
             raise ConfigurationError("检索策略版本只能是1至4。")
-        prompt_cache_layout_version = value.get("prompt_cache_layout_version", 29)
-        if type(prompt_cache_layout_version) is not int or prompt_cache_layout_version not in range(1, 30):
-            raise ConfigurationError("请求缓存布局版本只能是1至29。")
+        prompt_cache_layout_version = value.get("prompt_cache_layout_version", 30)
+        if type(prompt_cache_layout_version) is not int or prompt_cache_layout_version not in range(1, 31):
+            raise ConfigurationError("请求缓存布局版本只能是1至30。")
         trace_level = str(value.get("trace_level", defaults.trace_level)).lower()
         if trace_level not in {"compact", "standard", "full"}:
             raise ConfigurationError("过程记录级别只能是 compact、standard 或 full。")
@@ -946,9 +947,9 @@ class Settings:
             value = {**value, "retrieval_policy_version": 4}
         # 旧全局设置曾随保存携带内部布局版本；只升级新任务的内存默认，不改原文件或快照。
         # 未知值、布尔值等仍交from_mapping报错，不能借升级掩盖配置损坏。
-        layout_version = value.get("prompt_cache_layout_version", 29)
-        if type(layout_version) is int and layout_version in range(1, 29):
-            value = {**value, "prompt_cache_layout_version": 29}
+        layout_version = value.get("prompt_cache_layout_version", 30)
+        if type(layout_version) is int and layout_version in range(1, 30):
+            value = {**value, "prompt_cache_layout_version": 30}
         # 新任务回到作者的角色范围与档位；旧快照仍按记录中的配置恢复。
         value.pop("openai_recommended_reasoning", None)
         value.pop("disable_model_reasoning", None)

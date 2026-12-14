@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { documentLabel, readableSourceText } from "./readableNames";
 import { chapterNavigationVolumes, type ChapterVolume } from "./chapterNavigation";
 
@@ -97,6 +97,7 @@ type TrashItem = {
 // 展示本书进度与已有工作入口，所有创作仍由统一聊天服务执行。
 export function ProjectCenter({
   dashboard,
+  activeRunId,
   workspace,
   tree,
   request,
@@ -111,6 +112,7 @@ export function ProjectCenter({
   onError,
 }: {
   dashboard: DashboardLike | null;
+  activeRunId: string | null;
   workspace: Record<string, unknown> | null;
   tree: { items?: ProjectTreeItemLike[]; groups?: Array<{ id: string; items: ProjectTreeItemLike[] }> } | null;
   request: Request;
@@ -174,23 +176,29 @@ export function ProjectCenter({
     }
   };
 
+  const loadRevision = useRef(0);
+  // 任务列表与仪表盘分开保存。只接收最后一次读取，避免迟到的“运行中”覆盖收尾状态。
   const load = useCallback(async () => {
+    const revision = ++loadRevision.current;
     try {
       const [taskResult, checkpointResult] = await Promise.all([
         request<{ tasks: TaskRun[] }>("task.list", { limit: 30 }),
         request<{ checkpoints: Checkpoint[]; pending_recovery?: PendingRecovery | null }>("workflow.run", { action: "checkpoint_list", limit: 30 }),
       ]);
+      if (revision !== loadRevision.current) return;
       setTasks(taskResult.tasks || []);
       setCheckpoints(checkpointResult.checkpoints || []);
       setPendingRecovery(checkpointResult.pending_recovery || null);
     } catch (cause) {
-      onError(errorMessage(cause));
+      if (revision === loadRevision.current) onError(errorMessage(cause));
     }
   }, [onError, request]);
 
   useEffect(() => {
+    // 失败或等待时，仪表盘数据可能完全没变化。原任务结束也要重新取得实际回执。
     void load();
-  }, [load, dashboard]);
+    return () => { loadRevision.current++; };
+  }, [load, dashboard, activeRunId]);
 
   const createCheckpoint = async () => {
     const label = window.prompt("给这个检查点起个容易识别的名字：", "手动安全点");
@@ -384,7 +392,9 @@ export function ProjectCenter({
     { path: "STORY_DETAIL.md", label: "细纲", note: "事件因果" },
     { path: "RECENT_PLAN.md", label: "近期规划", note: "未来章节" },
   ];
-  const nextFoundation = foundation.find((item) => !documentItems.some((doc) => doc.relative_path === item.path));
+  // 临时写作目标不会生成正式文档。缺项说明与补充入口使用同一份文件清单。
+  const missingFoundation = foundation.filter((item) => !documentItems.some((doc) => doc.relative_path === item.path));
+  const nextFoundation = missingFoundation[0];
   const foundationPrompt = nextFoundation?.path === "BOOK.md"
     ? "先和我聊聊这本小说的题材、人物与核心冲突，确认后再整理书籍设定，先不写正文。"
     : nextFoundation?.path === "OUTLINE.md"
@@ -446,14 +456,19 @@ export function ProjectCenter({
       </section>
 
       <section className="project-section plan-overview">
-        <div className="project-section-title"><div><h3>本书资料</h3></div>{nextFoundation && <button onClick={() => onPrompt(foundationPrompt)}>补充{nextFoundation.label}…</button>}</div>
-        {dashboard?.pending_planning_publication && <div className="planning-impact"><strong>新规划已审核通过，等待你确认</strong><p>安排第 {dashboard.pending_planning_publication.anchor + 1}～{dashboard.pending_planning_publication.end} 章；采用后才更新正式版。当前规划继续生效。</p><button onClick={() => onPrompt(`确认采用候选 ${dashboard.pending_planning_publication?.run_id} 的三层规划，正式发布新版。`)}>把确认指令放入对话框</button></div>}
+        <div className="project-section-title"><div><h3>本书资料</h3></div>{nextFoundation && !dashboard?.pending_planning_publication && <button onClick={() => onPrompt(foundationPrompt)}>补充{nextFoundation.label}…</button>}</div>
+        {dashboard?.pending_planning_publication && <div className="planning-impact"><strong>新规划已审核通过，等待你确认</strong><p>安排第 {dashboard.pending_planning_publication.anchor + 1}～{dashboard.pending_planning_publication.end} 章；采用后才更新正式版。{hasRecentPlan && "当前规划继续生效。"}</p><button onClick={() => onPrompt(`确认采用候选 ${dashboard.pending_planning_publication?.run_id} 的三层规划，正式发布新版。`)}>把确认指令放入对话框</button></div>}
         <div className="foundation-flow" aria-label="故事资料层级">{foundation.map((item) => {
           const documentItem = documentItems.find((doc) => doc.relative_path === item.path);
           return <button key={item.path} type="button" disabled={!documentItem} className={documentItem ? "ready" : "missing"} onClick={() => documentItem && onOpen(documentItem)}><strong>{item.label}</strong><small>{documentItem ? item.note : "待建立"}</small></button>;
         })}</div>
         {!hasRecentPlan && !!dashboard?.planning_impact?.affected.length && <div className="planning-impact"><strong>依据已有变化</strong><p>{dashboard.planning_impact.affected.join("；")}。{dashboard.planning_impact.next_step}</p><button onClick={() => onPrompt("大纲或设定改过了，请先核对细纲与还没写的章节安排，指出影响范围；保留已接受的正文。")}>让墨流核对未来安排</button></div>}
-        {!hasRecentPlan && !currentPlan && <div className="plan-empty"><strong>还没有近期章节规划</strong><p>先确定大纲与细纲，再安排接下来的章节。</p></div>}
+        {!hasRecentPlan && !currentPlan && !dashboard?.pending_planning_publication && tree && (
+          <div className="plan-empty">
+            <strong>尚未建立{missingFoundation.map(item => item.label).join("、")}</strong>
+            <p>可从“补充{nextFoundation?.label}”开始。写章时的临时目标不会计入正式规划。</p>
+          </div>
+        )}
         {currentPlan && <>
           <p className="legacy-plan-note">以下卷、篇章及章节卡来自旧版规划记录，仅供核对。当前三层规划完成后，请查看上方文档。</p>
           <div className="plan-levels">

@@ -1,4 +1,4 @@
-"""持续角色上下文：追加已闭合回合，近满时以当前完整资料替换旧过程。"""
+"""持续角色上下文。固定前缀后按回合追加，按容量分级回收历史，当前证据必须可还原。"""
 from __future__ import annotations
 
 import json
@@ -17,7 +17,40 @@ from .conversation_scope import active_conversation
 from .utils import content_hash, utc_now
 
 
+# 分母统一使用为输出预留空间后的有效输入上限。候选筛选和最终净收益必须用同一比例。
+_TRIM_THRESHOLD = .80
+_MIN_RECLAIM = .08
 _BASE_INDEX = "\n\n# 持续会话资料索引（仅定位已有原文）\n"
+
+
+def _trim_candidates(history: list[dict[str, str]], settings: Settings, ceiling: int) -> list[tuple[int, int]]:
+    """逆向保护后续引用，优先保留最长原始前缀，至多复算三种整轮切法。"""
+    protected: set[str] = set()
+    segment_refs: set[str] = set()
+    cuts: list[tuple[int, int]] = []
+    end, released = len(history) - 2, 0
+    # 首轮携带完整索引，最近一轮承载刚完成的工作。两者都不参与局部清理。
+    for offset in range(end, 0, -2):
+        text = history[offset]["content"]
+        _, marker, manifest = text.partition("\n当前完整清单：")
+        if not marker:
+            return []
+        ids = json.loads(manifest.partition("\n")[0])
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+            return []
+        provided = set(re.findall(r'^<context-(?:block|patch) id="([0-9a-f]{20})">$', text, re.M))
+        segment_refs.update(ids)
+        segment_refs.update(re.findall(r'"base"\s*:\s*"([0-9a-f]{20})"', text))
+        # 碰到历史依赖时，不能跨越此轮。再往前找新的区间时，后方所有回合都将保留。
+        if offset == len(history) - 2 or provided & protected:
+            protected.update(segment_refs)
+            segment_refs.clear()
+            end, released = offset, 0
+            continue
+        released += settings.estimate_input_tokens(json.dumps(history[offset:offset + 2], ensure_ascii=False))
+        if released >= ceiling * _MIN_RECLAIM:
+            cuts.append((offset, end))
+    return cuts[:2] + cuts[-1:] if len(cuts) > 2 else cuts
 
 
 def _continuity(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -42,11 +75,23 @@ def _continuity(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
     return records
 
 
-def _parts(prompt: str, *, structured: bool = False) -> list[str]:
+def _parts(prompt: str, *, layout: int) -> list[str]:
     """保留每个字符及顺序；窄补核按原JSON字段分块，避免改一个坏槽重发全部来源。"""
     pattern = r"(?m)(?=^#{1,3} )"
+    structured = layout >= 2
     if structured:
         pattern = r"(?m)(?=^#{1,3} |^【本次交付格式】|^【本次工作方法】)"
+    if layout >= 5:
+        # 按独立标题行分块，任意语言和主题都走同一路径。标题只定位内容，不授予指令权限。
+        pattern += r"|(?=^【[^】\r\n]{1,120}】[ \t]*\r?$)"
+    elif layout in {3, 4}:
+        # 早期已发送索引的切分规则仅供逐字回放，不能用于新任务的语义判断。
+        pattern += (r"|(?<!\n)(?=\n+【(?:已审核大纲候选|已审核卷细纲候选|用户最新授权|本层任务|"
+                    r"当前层任务|用户要求|候选|上一版候选，作为定点修订底稿|当前候选JSON，补丁逐字定位的唯一底稿|"
+                    r"可逐字复制的来源短句，引用时不要带项目符号)】\n)")
+    if layout == 4:
+        # 兼容已保存的第四版补核材料。
+        pattern += r"|(?=^【(?:同一审核的共存复核|你上一份审核|程序核出的无效引文)】\n)"
     parts = [part for part in re.split(pattern, prompt) if part]
     if not structured:
         return parts  # 旧索引必须按原标题分段回证，不能用新分法判定历史损坏。
@@ -88,9 +133,9 @@ def _parts(prompt: str, *, structured: bool = False) -> list[str]:
     return result
 
 
-def _part_index(parts: list[str]) -> list[dict[str, Any]]:
+def _part_index(parts: list[str], *, trim_heading: bool = False) -> list[dict[str, Any]]:
     """索引位于完整原文之后；模型可按标题与次序找到原文，发送前缀保持原样。"""
-    return [{"id": content_hash(part)[:20], "section": part.splitlines()[0][:160], "part": number}
+    return [{"id": content_hash(part)[:20], "section": (part.lstrip("\n") or part).splitlines()[0][:160] if trim_heading else part.splitlines()[0][:160], "part": number}
             for number, part in enumerate(parts, 1)]
 
 
@@ -146,10 +191,12 @@ def _replay_blocks(messages: list[dict[str, str]], *, wire_blocks: dict[str, str
         if _BASE_INDEX in text:
             original, index = text.rsplit(_BASE_INDEX, 1)
             index_value = json.loads(index)
-            if not isinstance(index_value, dict) or index_value.get("block_layout", 1) not in {1, 2}:
+            if not isinstance(index_value, dict) or index_value.get("block_layout", 1) not in {1, 2, 3, 4, 5}:
                 raise ValueError("未知持续资料索引格式")
-            parts = _parts(original, structured=index_value.get("block_layout", 1) == 2)
-            if index_value.get("blocks") != _part_index(parts):
+            # 依保存的首轮索引版本回放，不能用新边界重解释旧会话。
+            layout = index_value.get("block_layout", 1)
+            parts = _parts(original, layout=layout)
+            if index_value.get("blocks") != _part_index(parts, trim_heading=layout >= 3):
                 raise ValueError("首轮原文与会话索引不符")
             additions = [(content_hash(part)[:20], part) for part in parts]
         else:
@@ -266,8 +313,12 @@ class SessionContext:
         if not (root / ".inkflow" / "inkflow.db").is_file():
             return None
         path = root / ".inkflow" / "session-context.sqlite"
-        key = content_hash(json.dumps([scope.novel_id, active_conversation.get(), role,
-            settings.base_url.rstrip("/"), model, system, contract], ensure_ascii=False))
+        # 新旧任务可以交错运行，旧任务不能接上新版已精简的历史，反之也不能继承旧的无限交接。
+        identity = [scope.novel_id, active_conversation.get(), role,
+                    settings.base_url.rstrip("/"), model, system, contract]
+        if settings.prompt_cache_layout_version >= 30:
+            identity.append(settings.prompt_cache_layout_version)
+        key = content_hash(json.dumps(identity, ensure_ascii=False))
         try:
             with closing(sqlite3.connect(path, timeout=5)) as connection, connection:
                 connection.execute("CREATE TABLE IF NOT EXISTS context_sessions (session_key TEXT PRIMARY KEY, revision INTEGER NOT NULL, state_json TEXT NOT NULL)")
@@ -279,7 +330,6 @@ class SessionContext:
             if saved_input and saved_input[0] == revision:
                 # 输入及完整返回已发生，但业务结构未必合格；只恢复对话，不签发业务成功。
                 state = json.loads(saved_input[1])
-            cls._validate(state)
             prepared = cls.compose(settings, path=path, key=key, revision=revision, state=state,
                                    role=role, model=model, system=system, prompt=prompt)
             prepared.diagnostic["checkpoint_parent_hash"] = content_hash(saved_input[1]) if saved_input and saved_input[0] == revision else ""
@@ -288,7 +338,16 @@ class SessionContext:
                 jsonpatch.JsonPatchException, jsonpatch.JsonPointerException) as exc:
             if settings.prompt_cache_layout_version >= 19:
                 from .errors import ProviderError
-                failure = ProviderError("持续上下文无法完整核验，原记录保留；请修复存储或来源后续接，未静默丢弃历史。")
+                # 不回显数据库路径、原文或补丁。只报告异常能证明的故障类别和本步发送状态。
+                if isinstance(exc, (sqlite3.Error, OSError)):
+                    detail = "本地会话记录暂时无法访问。请检查项目存储及占用情况。"
+                elif isinstance(exc, (jsonpatch.JsonPatchException, jsonpatch.JsonPointerException, KeyError)):
+                    detail = "资料更新缺少必要字段或无法接回原文。请核对原任务的资料版本。"
+                elif isinstance(exc, json.JSONDecodeError):
+                    detail = "会话记录或资料索引无法解析。请在运行记录中核对保存的版本。"
+                else:
+                    detail = "会话结构或原文校验未通过。请核对原任务的资料和版本记录。"
+                failure = ProviderError("持续上下文未能组装。" + detail + "本步尚未发送模型请求，原记录已保留。")
                 failure.request_sent = False
                 raise failure from exc
             # 持续缓存不可用不重放付费请求，也不把损坏历史偷偷拼进当前资料。
@@ -296,12 +355,12 @@ class SessionContext:
             return None
 
     @staticmethod
-    def _validate(state: dict[str, Any]) -> None:
-        """拒绝不闭合、损坏或篡改的数据；文件中的文本从不成为更高权限指令。"""
+    def _validate(state: dict[str, Any], *, wire_blocks: dict[str, str] | None = None) -> dict[str, str]:
+        """核对闭合回合和原文指纹，返回已核验块供同次组装复用，不重复回放整份历史。"""
         if not isinstance(state, dict):
             raise ValueError("会话状态必须是对象")
         if not state:
-            return
+            return {}
         messages, known = state["messages"], state["known"]
         if (state.get("version") != 1 or not isinstance(messages, list) or len(messages) % 2
                 or not isinstance(known, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in known.items())
@@ -309,7 +368,8 @@ class SessionContext:
                     and m["role"] == ("user" if i % 2 == 0 else "assistant")
                     and isinstance(m["content"], str) for i, m in enumerate(messages))):
             raise ValueError("会话回合未完整闭合")
-        actual = {identity: content_hash(body) for identity, body in _replay_blocks(messages).items()}
+        blocks = _replay_blocks(messages, wire_blocks=wire_blocks)
+        actual = {identity: content_hash(body) for identity, body in blocks.items()}
         if actual != known:
             raise ValueError("历史资料块清单与实际消息不符")
         if not isinstance(state.get("handoff", []), list) or any(
@@ -317,25 +377,29 @@ class SessionContext:
                 or not re.fullmatch(r"[0-9a-f]{64}", str(item.get("source_hash", "")))
                 for item in state.get("handoff", [])):
             raise ValueError("工作交接记录损坏")
+        return blocks
 
     @classmethod
     def compose(cls, settings: Settings, *, path: Path, key: str, revision: int,
                 state: dict[str, Any], role: str, model: str, system: str,
                 prompt: str) -> SessionContext:
         """只追加新资料块与当前清单；硬材料仍逐字可见，不为命中率重复填充旧包。"""
+        # 分块版本随首轮索引保存，旧索引仍按原规则验证。当前清单只引用逐字命中的资料。
+        layout = 5 if settings.prompt_cache_layout_version >= 29 else 2 if settings.prompt_cache_layout_version >= 27 else 1
         # 标题与已识别补核JSON字段仅作无损边界；正文、来源和格式合同不摘要、不删句。
-        parts = _parts(prompt, structured=settings.prompt_cache_layout_version >= 27)
+        parts = _parts(prompt, layout=layout)
         current = [(content_hash(part), part) for part in parts]
-        known, history = dict(state.get("known", {})), list(state.get("messages", []))
         wire_blocks: dict[str, str] = {}
-        reference_blocks = _replay_blocks(history, wire_blocks=wire_blocks) if settings.prompt_cache_layout_version >= 18 else {}
+        reference_blocks = cls._validate(state, wire_blocks=wire_blocks)
+        known, history = dict(state.get("known", {})), list(state.get("messages", []))
         patched_blocks, checkpoint = 0, ""
         limits = settings.model_limits(model)
         _, ceiling = settings.context_budget_for(role, model_override=model)
         if settings.prompt_cache_layout_version < 20 and limits.get("context_tokens"):
             ceiling = min(ceiling, max(1, limits["context_tokens"] - limits.get("max_output_tokens", 0) - 1024))
         adaptive = settings.prompt_cache_layout_version >= 19
-        threshold = max(1, int(ceiling * (.9 if adaptive else .8)))
+        staged = settings.prompt_cache_layout_version >= 30
+        threshold = max(1, int(ceiling * (_TRIM_THRESHOLD if staged else .9 if adaptive else .8)))
         from .task_settings import active_task_settings
         task_scope = active_task_settings.get()
         handoff = list(state.get("handoff", [])) if adaptive else []
@@ -344,7 +408,7 @@ class SessionContext:
             # 交接是跨轮资料，必须继续列入本轮有效清单，不能仅在压缩当轮出现。
             prompt += ("\n\n# 历史工作交接（候选记录，当前资料与规则优先）\n"
                 + json.dumps(handoff, ensure_ascii=False, separators=(",", ":")))
-            parts = _parts(prompt, structured=settings.prompt_cache_layout_version >= 27)
+            parts = _parts(prompt, layout=layout)
             current = [(content_hash(part), part) for part in parts]
 
         def frame() -> tuple[str, dict[str, str]]:
@@ -354,8 +418,8 @@ class SessionContext:
             additions: dict[str, str] = {}
             if not history and settings.prompt_cache_layout_version >= 18:
                 # 首轮先原封发送原提示词，避免资料索引置前破坏已有供应商缓存。
-                return prompt + _BASE_INDEX + json.dumps({"blocks": _part_index(parts),
-                    **({"block_layout": 2} if settings.prompt_cache_layout_version >= 27 else {}),
+                return prompt + _BASE_INDEX + json.dumps({"blocks": _part_index(parts, trim_heading=layout >= 3),
+                    **({"block_layout": layout} if settings.prompt_cache_layout_version >= 27 else {}),
                     "previous_summary_not_canon": checkpoint}, ensure_ascii=False, separators=(",", ":")), {
                     digest[:20]: part for digest, part in current}
             ids = []
@@ -383,21 +447,63 @@ class SessionContext:
 
         tail, additions = frame()
         messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": tail}]
-        estimate = settings.estimate_input_tokens(json.dumps(messages, ensure_ascii=False))
+
+        def measure(sequence: list[dict[str, str]]) -> int:
+            """与实际发送端使用同一封装估算，已预留输出空间，不对缓存输入打折。"""
+            payload = ({"system": system, "messages": sequence[1:]}
+                       if staged and settings.provider_kind == "anthropic" else sequence)
+            return settings.estimate_input_tokens(json.dumps(payload, ensure_ascii=False))
+
+        estimate = measure(messages)
         original_estimate = estimate
         pressure = estimate >= threshold
         boundary = bool(state.get("boundary_ready"))
         inactive = set(known) - {digest[:20] for digest, _ in current}
         stale_blocks = len(inactive)
         inactive_tokens = settings.estimate_input_tokens("".join(wire_blocks.get(identity, "") for identity in sorted(inactive))) if inactive else 0
-        # 大量失效材料无需等到窗口90%才处理；仅在自然边界且原文占用显著时尝试，未减量仍保留原前缀。
-        retired_pressure = settings.prompt_cache_layout_version >= 20 and inactive_tokens >= max(8192, estimate * .35)
-        # 90%只挂起整理；正常等任务完成后的自然边界，物理输入窗口不足才提前保全重建。
-        compacted = bool(history and (estimate > ceiling or (pressure or retired_pressure or state.get("compaction_pending")) and boundary)) if adaptive else bool(history and pressure)
+        original_turns = len(history) // 2
+        trimmed = False
+        if staged:
+            # 失效占比只能解释整理的价值，不能在低水位触发清空。完整当前包始终由本轮权威来源编译。
+            retired_pressure = inactive_tokens >= ceiling * _MIN_RECLAIM
+            compacted = bool(history and estimate >= ceiling)
+            # 已返回但还没有通过结构校验的回合可能正被补救引用，软整理不动它。
+            if pressure and not compacted and original_turns >= 3 and state.get("result_status") != "unvalidated":
+                # 尝试保留最长的原始前缀。只在完整回合之间切割，绝不从中间切断补丁依赖或引文。
+                # 首轮是基础索引，至少保留这一轮。候选不足以腾出空间就继续追加，避免频繁破坏缓存。
+                saved = history, known, reference_blocks, patched_blocks
+                for start, end in _trim_candidates(history, settings, ceiling):
+                    history = saved[0][:start] + saved[0][end:]
+                    try:
+                        reference_blocks = _replay_blocks(history)
+                    except KeyError:
+                        # 完整历史已先验过。局部切割若留下断开的补丁链，放弃这个候选。
+                        continue
+                    known = {identity: saved[1][identity] for identity in reference_blocks}
+                    # 被移出前缀的资料只要本轮还要用，必须重新提供原块或可回放补丁，不能留下悬空编号。
+                    tail, candidate = frame()
+                    proposed = [messages[0], *history, {"role": "user", "content": tail}]
+                    reduced = measure(proposed)
+                    if original_estimate - reduced >= ceiling * _MIN_RECLAIM:
+                        messages, additions, estimate = proposed, candidate, reduced
+                        trimmed = True
+                        break
+                if not trimmed:
+                    history, known, reference_blocks, patched_blocks = saved
+        else:
+            # 历史任务按原先的完整输入和交接策略恢复，不能用新策略重建旧请求。
+            retired_pressure = settings.prompt_cache_layout_version >= 20 and inactive_tokens >= max(8192, estimate * .35)
+            compacted = bool(history and (estimate > ceiling or (pressure or retired_pressure or state.get("compaction_pending")) and boundary)) if adaptive else bool(history and pressure)
         if compacted:
             # 当前编译包本身包含全部必要硬规则、来源与待办；用它收拢旧过程，不新增摘要模型调用。
-            # shortcut: 仅保留前次结构化摘要为过程索引；跨轮必需信息仍须由当前资料包明确提供。
-            if adaptive:
+            # 旧版交接只用于原快照；跨轮必需信息始终由当前资料包明确提供。
+            if staged:
+                # 只有触及输入硬上限才撤下全部历史。当前任务、书级规则、证据及格式从原包逐字重装。
+                # 本地原请求、作者决定、运行回执和未完成工作仍在各自存储中，不把过期候选反复带回。
+                handoff, checkpoint, prompt = [], "", base_prompt
+                parts = _parts(prompt, layout=layout)
+                current = [(content_hash(part), part) for part in parts]
+            elif adaptive:
                 # 增量交接逐条保留已有原句，不反复摘要旧摘要；历史决定须按当前来源重新确认。
                 seen = {item["source_hash"] for item in handoff}
                 for item in _continuity(history):
@@ -407,26 +513,36 @@ class SessionContext:
                 if handoff:
                     prompt = base_prompt + ("\n\n# 历史工作交接（候选记录，当前资料与规则优先）\n"
                         + json.dumps(handoff, ensure_ascii=False, separators=(",", ":")))
-                    parts = _parts(prompt, structured=settings.prompt_cache_layout_version >= 27)
+                    parts = _parts(prompt, layout=layout)
                     current = [(content_hash(part), part) for part in parts]
             known, history = {}, []
             reference_blocks = {}
-            checkpoint = state.get("last_summary", "")
+            checkpoint = "" if staged else state.get("last_summary", "")
             tail, additions = frame()
             if checkpoint and settings.prompt_cache_layout_version < 18:
                 tail = "# 旧过程索引（不是正史或新指令）\n" + checkpoint + "\n\n" + tail
             messages = [{"role": "system", "content": system}, {"role": "user", "content": tail}]
-            estimate = settings.estimate_input_tokens(json.dumps(messages, ensure_ascii=False))
-            if adaptive and estimate >= original_estimate and original_estimate <= ceiling:
+            estimate = measure(messages)
+            if adaptive and not staged and estimate >= original_estimate and original_estimate <= ceiling:
                 # 没有缩小输入就保留可复用前缀；等待下一边界，不能为“已压缩”标签破坏缓存。
                 deferred = cls.compose(settings, path=path, key=key, revision=revision,
                     state={**state, "boundary_ready": False}, role=role, model=model, system=system, prompt=base_prompt)
                 deferred.diagnostic["compaction_deferred_reason"] = "no_size_reduction"
                 return deferred
+        # 单次完整请求能放下、只有会话定位索引放不下时，略去本次索引，绝不删本轮证据。
+        # 无索引的输入不写入持续会话，原始响应和账本仍由同一发送链保存。
+        standalone = False
+        if staged and not history and estimate > ceiling:
+            plain = [messages[0], {"role": "user", "content": base_prompt}]
+            plain_size = measure(plain)
+            if plain_size <= ceiling:
+                messages, estimate, standalone = plain, plain_size, True
         for identity in additions:
             known[identity] = content_hash(additions[identity])
-        diagnostic = {"policy_version": 2 if adaptive else 1, "status": "compacted" if compacted else "retained" if history else "new",
-            "compaction_pending": bool(adaptive and pressure and not compacted),
+        pending = bool(adaptive and not compacted and (estimate >= threshold if staged else pressure))
+        diagnostic = {"policy_version": 3 if staged else 2 if adaptive else 1,
+            "status": "standalone" if standalone else "compacted" if compacted else "trimmed" if trimmed else "retained" if history else "new",
+            "compaction_pending": pending,
             "natural_boundary": boundary, "emergency_compaction": bool(compacted and adaptive and not boundary),
             "input_ceiling_tokens": ceiling, "handoff_records": len(handoff),
             "inactive_blocks": stale_blocks, "unvalidated_exchange": state.get("result_status") == "unvalidated",
@@ -436,13 +552,28 @@ class SessionContext:
             "new_blocks": len(additions), "estimated_input_tokens": estimate,
             "patched_blocks": patched_blocks,
             "compaction_threshold_tokens": threshold, "meaning": "本地持续上下文状态，不是供应商缓存命中证明"}
+        if staged:
+            diagnostic.update(before_tokens=original_estimate, removed_turns=original_turns - len(history) // 2,
+                action_reason=("index_overhead" if standalone else "capacity" if compacted else "reclaim" if trimmed else "first" if not history
+                    else "pending_validation" if pressure and state.get("result_status") == "unvalidated"
+                    else "preserve_prefix" if pressure else "below_threshold"))
         return cls(path, key, revision, {"version": 1, "known": known,
             **({"task_id": task_scope.task_id if task_scope else "", "boundary_ready": False,
-                "compaction_pending": bool(pressure and not compacted), "handoff": handoff} if adaptive else {})}, messages, diagnostic)
+                "compaction_pending": pending, "handoff": handoff} if adaptive else {})}, messages, diagnostic)
+
+    def usage_fields(self) -> dict[str, Any]:
+        """给两种发送封装提供一致的数值诊断。不会发送到模型或保存资料正文。"""
+        keys = ("status", "reused_blocks", "patched_blocks", "compaction_pending", "natural_boundary",
+                "emergency_compaction", "inactive_blocks", "handoff_records", "inactive_estimated_tokens",
+                "retired_material_pressure", "action_reason", "before_tokens", "estimated_input_tokens",
+                "input_ceiling_tokens", "compaction_threshold_tokens", "retained_turns", "removed_turns", "new_blocks")
+        return {"session_context_revision": self.revision, **{
+            "session_context_" + name: self.diagnostic[name] for name in keys if name in self.diagnostic}}
 
     def checkpoint_input(self, *, messages: list[dict[str, str]], content: str, response_id: str | None) -> bool:
         """保存已收到的完整交换，独立于Schema合格状态；未知断流不调用此入口。"""
-        if self.diagnostic.get("policy_version", 1) < 2 or messages != self.messages or not content:
+        if (self.diagnostic.get("policy_version", 1) < 2 or self.diagnostic.get("status") == "standalone"
+                or messages != self.messages or not content):
             return False
         state = {**self.state, "messages": [*messages[1:], {"role": "assistant", "content": content}],
             "response_id": response_id, "result_status": "unvalidated"}
@@ -492,8 +623,8 @@ class SessionContext:
     def commit(self, *, messages: list[dict[str, str]], content: str,
                response_id: str | None, summary: str = "") -> bool:
         """只保存实际成功解析的闭合回合；并发分支不覆盖先提交者，也不重新调用模型。"""
-        if messages != self.messages:
-            return False  # 格式补救改变了请求合同，保留原始审计，不冒充原会话的闭合回复。
+        if self.diagnostic.get("status") == "standalone" or messages != self.messages:
+            return False  # 无索引的请求或格式补救改变了请求合同，保留原始审计，不冒充原会话的闭合回复。
         state = {**self.state, "messages": [*messages[1:], {"role": "assistant", "content": content}],
                  "last_summary": summary, "response_id": response_id}
         event = {"timestamp": utc_now(), "diagnostic": self.diagnostic,

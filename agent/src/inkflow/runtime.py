@@ -16,6 +16,64 @@ from .model_usage import normalized_usage
 COMPLETION_ATTEMPT_LIMIT = 10  # 同任务同节点的累计处理上限；续接不重置历史次数。
 
 
+def _attempt_summary(fragment: dict[str, Any]) -> str:
+    """把本地整理决策与本次实报分开解释，不从前缀长度推断命中或外部服务状态。"""
+    if not fragment.get("request_sent"):
+        return "请求未记为已发送，无法确认缓存命中。"
+    info = fragment.get("diagnostic") or {}
+    action = info.get("session_context_action_reason")
+    role = {"editor": "编辑", "coordinator": "协调", "writer": "写作", "reviewer": "审查",
+            "memory_keeper": "记忆整理"}.get(fragment.get("role"), "模型")
+    # 只根据这次实际异常解释。接收失败不能推断账户、费用或服务端是否已完成。
+    failures = {
+        "ValidationError": "返回内容没有通过格式或字段校验，请查看缺项。",
+        "JSONDecodeError": "回复没有解析成完整的结构化结果。",
+        "HTTP_401": "模型服务未通过身份验证。",
+        "HTTP_402": "模型服务拒绝计费，请核对余额或订阅。",
+        "HTTP_403": "模型服务拒绝访问，请核对权限。",
+        "HTTP_429": "服务限制了这次请求，请核对调用频率和额度。",
+        "HTTP_503": "服务暂不可用。",
+        "ReadTimeout": "读取超时，是否完整返回仍待核实。",
+        "ConnectError": "未能连接模型服务，请核对网络和服务地址。",
+        "RemoteProtocolError": "传输协议异常，返回完整性待核。",
+    }
+    status = fragment.get("outcome")
+    parts = [role + " · " + (failures.get(fragment.get("error_type"), "本次请求未完成，具体原因见运行记录。")
+             if status == "failed" else "已停止本次请求。" if status == "cancelled" else "本次请求已记录。")]
+    if action:
+        before, after, capacity, threshold, keep, removed, reused, added = (
+            info.get("session_context_" + k) for k in ("before_tokens", "estimated_input_tokens", "input_ceiling_tokens",
+                "compaction_threshold_tokens", "retained_turns", "removed_turns", "reused_blocks", "new_blocks"))
+        if all(type(v) is int and v >= 0 for v in (before, after, capacity, threshold, keep, removed, reused, added)):
+            if action == "index_overhead":
+                parts.append("会话索引放不下，单独发送完整当前资料，保留原会话。")
+            elif action == "capacity":
+                parts.append(f"预计 {before:,} 已触及 {capacity:,} 的输入上限。移出旧的 {removed} 轮，按当前规则和资料重新组装。")
+            elif action == "reclaim":
+                parts.append(f"预计 {before:,} 达到整理线 {threshold:,}。移出中间 {removed} 轮，保留 {keep} 轮（含首尾），补回仍需的材料。")
+            elif action == "first":
+                parts.append("当前会话没有可接续的同角色、同配置历史。")
+            elif action == "pending_validation":
+                parts.append("前一轮仍待校验，暂缓局部整理。")
+            elif action == "preserve_prefix":
+                parts.append("达到整理线，保护首尾和资料依赖后未找到足够省空间的切法，继续追加。")
+            else:
+                parts.append(f"未到整理线 {threshold:,}，沿用 {keep} 轮。")
+            parts.append(f"本地复用 {reused} 块，新增 {added} 块，预计输入 {after:,} 个词元。")
+    elif info.get("message_layout") == "system/history/repair":
+        parts.append("补交缺项时沿用了上一次请求的历史。")
+    elif info.get("message_layout") == "system/history/user/schema-tail":
+        parts.append("本次沿用上一次请求，追加新的交付要求。")
+    elif info.get("message_layout") == "system/user":
+        parts.append("本次单独发送当前资料，没有携带历史回合。")
+    actual, hit = fragment.get("input_tokens"), fragment.get("cache_hit_tokens")
+    if type(actual) is int and type(hit) is int and 0 <= hit <= actual and actual:
+        parts.append(f"服务商实报命中 {hit:,}/{actual:,}（{hit / actual:.1%}）。")
+    else:
+        parts.append("缺少完整缓存用量，命中率未知。")
+    return "".join(parts)
+
+
 class RunBudgetExceeded(ProviderError):
     """A resumable request-slice boundary, not a failed novel workflow."""
 
@@ -50,9 +108,18 @@ class RunRuntime:
     started: float = field(default_factory=time.monotonic)
 
     def reserve(self, estimated_tokens: int | None) -> int | None:
-        if self.calls >= self.max_calls or (self.max_tokens is not None and (
-                estimated_tokens is None or self.unknown_estimate_calls or self.tokens + estimated_tokens > self.max_tokens)):
-            raise RunBudgetExceeded("本次执行片段已达到调用或原始 Token 预算，进度已保留；继续任务会自动从断点恢复。")
+        """在发送前区分调用次数、未知占用与额度不足，保留原预算及已有进度。"""
+        reason = ""
+        if self.calls >= self.max_calls:
+            reason = f"本次执行已使用 {self.calls}/{self.max_calls} 次模型调用机会。"
+        elif self.max_tokens is not None:
+            if estimated_tokens is None or self.unknown_estimate_calls:
+                reason = "本次或此前请求的用量上界尚不明确，暂时无法确认剩余额度。"
+            elif self.tokens + estimated_tokens > self.max_tokens:
+                reason = (f"已用或预留 {self.tokens:,} 个词元，本步还需预留 {estimated_tokens:,} 个，"
+                          f"合计将超过 {self.max_tokens:,} 的预算。")
+        if reason:
+            raise RunBudgetExceeded(reason + "本步新请求未发出。请核对用量记录和剩余额度，再从原任务断点继续。")
         self.calls += 1
         if estimated_tokens is None:
             self.unknown_estimate_calls += 1
@@ -79,11 +146,11 @@ class RunRuntime:
             warnings.warn(f"用量通知暂未送达（{type(exc).__name__}）；已保留本次结算。", RuntimeWarning, stacklevel=2)
 
     def record_attempt(self, fragment: dict[str, Any]) -> None:
-        """Expose unsuccessful/unknown attempts without modifying the reserved budget."""
+        """同一尝试只解释一次，不增加请求，不修改预算结算。"""
         if any(item["attempt_id"] == fragment["attempt_id"] for item in self.attempt_fragments):
             return
         self.attempt_fragments.append(fragment)
-        self.publish({"type": "usage.attempt_finished", "summary": "模型尝试已记录，失败与未知用量保留",
+        self.publish({"type": "usage.attempt_finished", "stage": "usage.receipt", "summary": _attempt_summary(fragment),
                       "metadata": fragment})
 
     def snapshot(self) -> dict[str, Any]:
